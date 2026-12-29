@@ -12,11 +12,17 @@ permissions:
 
 concurrency:
   group: fork-windows-build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # the runner has 16 GB: with the release profile's link-time optimisation and line tables, four
+  # crates at a time run out of memory
+  CARGO_BUILD_JOBS: 2
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_DEBUG: "none"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: 2
 
 jobs:
   windows:
@@ -39,6 +45,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: fork-windows
+          cache-on-failure: true
       - name: Build and package
         shell: pwsh
         run: ./packaging/windows/package.ps1 -Arch x64 -PortableOnly
