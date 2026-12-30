@@ -39,9 +39,9 @@ jobs:
           - name: Import and export
             run: cargo test --profile ci -p solidcraft-io --lib --no-fail-fast
           - name: Configurations and fillets in the engine
-            run: cargo test --profile ci -p solidcraft-engine --lib --no-fail-fast -- config fillet blend
+            run: cargo test --profile ci -p solidcraft-engine --lib --no-fail-fast -- config fillet blend extent slanted extrude sketch_face
           - name: Lints
-            run: cargo fmt --all --check && cargo clippy --profile ci -p solidcraft-io -p solidcraft-engine --all-targets -- -D warnings
+            run: cargo fmt --all --check && cargo clippy --profile ci -p solidcraft-doc -p solidcraft-io -p solidcraft-engine --all-targets -- -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
