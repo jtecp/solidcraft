@@ -345,7 +345,7 @@ object_target!(
     /// Extrude's `to2`: a point, a plane, a construction point or a sketch point, with the handler's message.
     ToObject2,
     "must be a point [x, y, z] on the face, vertex or point the second side extrudes to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})",
-    "A plane the second side follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the second side on it; a plane at a slant or one the extrusion runs along is refused.",
+    "A plane the second side follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the second side on it; a plane at a slant cuts that end along it; a plane the extrusion runs along is refused.",
     "A construction point by name: the second side ends on the plane through it, parallel to the sketch, and follows it when it moves.",
     "A point of another sketch, by the sketch's id or name and the point's id: the second side ends on the plane through it, parallel to the sketch, and follows it (and its part) when it moves."
 );

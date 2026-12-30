@@ -27227,13 +27227,6 @@ fn feature_tools_with_constructor(
                     "not supported yet: a taper to a plane at a slant to the sketch; use a plane parallel to the sketch or a point".into(),
                 ));
             }
-            // The run between the two planes has no second side.
-            if to_slanted.is_some() && extent.distance2.is_some() {
-                return Err(DocError::Invalid(
-                    "not supported yet: two sides with a plane at a slant to the sketch; use one side, or a plane parallel to the sketch or a point"
-                        .into(),
-                ));
-            }
             let ends = ExtrudeEnds {
                 to: extent.to.map(|_| to_end_plane.is_some()),
                 through_all: extent.through_all,
@@ -27300,11 +27293,136 @@ fn feature_tools_with_constructor(
             }
             let from_slope = slanted_from.filter(|_| level_because.is_none());
             let from_plane = from_slope.or_else(|| to_slanted.map(|_| ss.plane.offset(from)));
+            // Two Sides: where the second side ends when it runs through all or to an object
+            // (#18691), measured as the first side is, from where the extrude starts; and the plane
+            // it ends on where that is at a slant to the sketch.
+            let mut second_slope: Option<Plane> = None;
+            let second_end = match (extent.through_all2, extent.to2) {
+                (_, Some(p)) => {
+                    let off = match &extent.to_offset2 {
+                        Some(e) => val(vals, e, Kind::Length)?,
+                        None => 0.0,
+                    };
+                    let h = match &extent.to2_ref {
+                        // A construction plane or point is found where it is now (#8527), as for the
+                        // first side. It has no face, so no body joins for it.
+                        Some(r) => match reference_end(&ctx, r, &ss.plane, centre, &regions)? {
+                            ReferenceEnd::Level(h) => h,
+                            ReferenceEnd::Slanted(pl) => {
+                                second_slope = Some(pl);
+                                level_on(&ss.plane, centre, &pl)?
+                            }
+                        },
+                        None => {
+                            let [to_named, from_named, _] = extent.named_picks();
+                            let name = f.face_names.get(usize::from(to_named) + usize::from(from_named)).map(String::as_str);
+                            let face = object_face_at_level(&tst, name, p.0, &ss.plane);
+                            let end_face = face.filter(|face| !on_edge_without_cap(&tst, *face, p.0, n));
+                            // A Join to it joins that body too, as for the first side.
+                            let second_body = face.filter(|_| !extent.to_body_apart).and_then(|(bi, _)| tst.bodies.get(bi)).map(|b| b.name.clone());
+                            to_body.extend(second_body.filter(|name| !to_body.contains(name)));
+                            // A flat face ends the second side on its plane, at a slant to the sketch too. The first
+                            // side cuts its tool back to a curved face, this one does not yet.
+                            if end_face.is_some_and(|face| square_face_level(&tst, face, &ss.plane).is_none()) {
+                                second_slope = flat_to_end(&tst, end_face, &ss.plane, centre, p.0);
+                                if second_slope.is_none() {
+                                    return Err(DocError::Invalid(
+                                        "not supported yet: the second side's To Object on a curved face or a face along the extrusion; pick a flat face, a vertex or a point, or use a Distance".into(),
+                                    ));
+                                }
+                            }
+                            match &second_slope {
+                                Some(slope) => level_on(&ss.plane, centre, slope)?,
+                                None => height_at(ObjectEnd::To, &tst, end_face, &ss.plane, centre, p.0),
+                            }
+                        }
+                    };
+                    let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                    let to = h + if h >= start { off } else { -off };
+                    if (to - start).abs() < 1e-9 {
+                        return Err(DocError::Invalid("the second side's To object is where the extrude starts".into()));
+                    }
+                    second_slope = second_slope.map(|slope| kernel::plane_raised(&ss.plane, &slope, to - h)).transpose()?;
+                    Some(SecondEnd::Level(to - start))
+                }
+                (true, None) => {
+                    let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                    Some(SecondEnd::Reach(through_all_distance(st, &ss.plane, start, &crate::plain(targets))?))
+                }
+                (false, None) => None,
+            };
+            // Two sides with an end on a plane at a slant: one run between the two sides' planes, as
+            // From a slanted face To a flat one is. Where each side has one level, that is the prism
+            // from the one to the other as well. The planes, and the way from the second to the first.
+            let two_sides = match &extent.distance2 {
+                Some(d2) if to_slanted.is_some() || second_slope.is_some() => {
+                    if tapered {
+                        return Err(DocError::Invalid(
+                            "not supported yet: a taper to a plane at a slant to the sketch; use a plane parallel to the sketch or a point".into(),
+                        ));
+                    }
+                    if extent.through_all || extent.through_all2 {
+                        return Err(DocError::Invalid(
+                            "not supported yet: one side Through All and the other to a plane at a slant to the sketch; give the Through All side a distance"
+                                .into(),
+                        ));
+                    }
+                    let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                    // Where a side at a distance ends: a plane as the start is, on a slanted From face too.
+                    let ends_at = |distance: f64| match &from_slope {
+                        Some(slope) => kernel::plane_raised(&ss.plane, slope, start + distance - from),
+                        None => Ok(ss.plane.offset(start + distance)),
+                    };
+                    let (first, first_plane) = match extent.to {
+                        Some(_) => {
+                            let Some(plane) = &to_end_plane else {
+                                return Err(DocError::Invalid(
+                                    "not supported yet: the first side To Object on a curved face and the second to a plane at a slant to the sketch; use one side"
+                                        .into(),
+                                ));
+                            };
+                            let past = extent.to_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                            let h = level_on(&ss.plane, centre, plane)?;
+                            let past = if h >= start { past } else { -past };
+                            (h + past - start, kernel::plane_raised(&ss.plane, plane, past)?)
+                        }
+                        None => {
+                            let d = val(vals, &extent.distance, Kind::Length)?;
+                            let first = if extent.direction == crate::Direction::Negative { -d } else { d };
+                            (first, ends_at(first)?)
+                        }
+                    };
+                    let (second, second_plane) = match (&second_end, second_slope) {
+                        (Some(SecondEnd::Level(level)), Some(slope)) => (*level, slope),
+                        (Some(SecondEnd::Level(level)), None) => (*level, ss.plane.offset(start + level)),
+                        _ => {
+                            let negative = extent.to.is_none() && extent.direction == crate::Direction::Negative;
+                            let second =
+                                val(vals, d2, Kind::Length)? * second_side(first, negative, extent.second_follows_first || extent.to.is_some());
+                            (second, ends_at(second)?)
+                        }
+                    };
+                    let run = first - second;
+                    if run.abs() < 1e-9 {
+                        return Err(DocError::Invalid("extrude distance is zero".into()));
+                    }
+                    if planes_cross_over(&second_plane, &first_plane, &ss.plane, &regions, run)? {
+                        return Err(DocError::Invalid(
+                            "the planes the two sides end on cross over the profile, so part of it would have no extent; pick planes that don't cross over it, or use a distance".into(),
+                        ));
+                    }
+                    // `d` below carries no direction yet: a first distance as entered.
+                    let entered = if extent.to.is_none() && extent.direction == crate::Direction::Negative { -first } else { first };
+                    Some((second_plane, first_plane, entered, run.signum()))
+                }
+                _ => None,
+            };
             // From a slanted face To a flat face or a point: the extrude runs from the From
             // face's plane to the To one's, each moved along the extrusion by its offset, and the
             // way it runs is read where they meet the line through the profiles' middle (#18825).
             // The planes and the signed distance between them there.
             let from_to = match (&from_plane, &to_end_plane) {
+                _ if two_sides.is_some() => two_sides,
                 (Some(fp), Some(tp)) if extent.to.is_some() => {
                     let start_offset = extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
                     let to_offset = extent.to_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
@@ -27323,7 +27441,7 @@ fn feature_tools_with_constructor(
                             "the From and To faces' planes cross over the profile, so part of it would have no extent; pick faces that don't cross over it, or use a distance".into(),
                         ));
                     }
-                    Some((from_plane, to_plane, to - start))
+                    Some((from_plane, to_plane, to - start, (to - start).signum()))
                 }
                 _ => None,
             };
@@ -27331,7 +27449,7 @@ fn feature_tools_with_constructor(
             // end back across the start, so the tool never reaches the object's face.
             let mut toward_to = true;
             let d = match (extent.to, &from_to) {
-                (Some(_), Some((_, _, d))) => *d,
+                (_, Some((_, _, d, _))) => *d,
                 (Some(p), None) => {
                     let off = match &extent.to_offset {
                         Some(e) => val(vals, e, Kind::Length)?,
@@ -27387,56 +27505,6 @@ fn feature_tools_with_constructor(
                     }
                 }
                 (None, _) => val(vals, &extent.distance, Kind::Length)?,
-            };
-            // Two Sides: where the second side ends when it runs through all or to an object
-            // (#18691), measured as the first side is, from where the extrude starts.
-            let second_end = match (extent.through_all2, extent.to2) {
-                (_, Some(p)) => {
-                    let off = match &extent.to_offset2 {
-                        Some(e) => val(vals, e, Kind::Length)?,
-                        None => 0.0,
-                    };
-                    let h = match &extent.to2_ref {
-                        // A construction plane or point is found where it is now (#8527), as for the
-                        // first side. It has no face, so no body joins for it.
-                        Some(r) => match reference_end(&ctx, r, &ss.plane, centre, &regions)? {
-                            ReferenceEnd::Level(h) => h,
-                            ReferenceEnd::Slanted(_) => {
-                                return Err(DocError::Invalid(
-                                    "not supported yet: the second side's To Object on a plane not parallel to the sketch; pick a plane parallel to the sketch or a point, or use a Distance".into(),
-                                ));
-                            }
-                        },
-                        None => {
-                            let [to_named, from_named, _] = extent.named_picks();
-                            let name = f.face_names.get(usize::from(to_named) + usize::from(from_named)).map(String::as_str);
-                            let face = object_face_at_level(&tst, name, p.0, &ss.plane);
-                            let end_face = face.filter(|face| !on_edge_without_cap(&tst, *face, p.0, n));
-                            // A Join to it joins that body too, as for the first side.
-                            let second_body = face.filter(|_| !extent.to_body_apart).and_then(|(bi, _)| tst.bodies.get(bi)).map(|b| b.name.clone());
-                            to_body.extend(second_body.filter(|name| !to_body.contains(name)));
-                            // The second side ends on a level, so only a plane parallel to the sketch fits: the
-                            // first side cuts its tool back to a curved or slanted face, this one does not yet.
-                            if end_face.is_some_and(|face| square_face_level(&tst, face, &ss.plane).is_none()) {
-                                return Err(DocError::Invalid(
-                                    "not supported yet: the second side's To Object on a curved face or a face not parallel to the sketch; pick a plane parallel to the sketch, a vertex or a point, or use a Distance".into(),
-                                ));
-                            }
-                            height_at(ObjectEnd::To, &tst, end_face, &ss.plane, centre, p.0)
-                        }
-                    };
-                    let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
-                    let to = h + if h >= start { off } else { -off };
-                    if (to - start).abs() < 1e-9 {
-                        return Err(DocError::Invalid("the second side's To object is where the extrude starts".into()));
-                    }
-                    Some(SecondEnd::Level(to - start))
-                }
-                (true, None) => {
-                    let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
-                    Some(SecondEnd::Reach(through_all_distance(st, &ss.plane, start, &crate::plain(targets))?))
-                }
-                (false, None) => None,
             };
             // The curved (or slanted) To face the tool is cut back to, with a taper or without
             // (#15820): see the straight path below. Not when the extrude runs From a slanted
@@ -27974,7 +28042,7 @@ fn feature_tools_with_constructor(
                 let (run_lo, run_hi) = match (&from_to, &from_slope) {
                     // From a slanted face To a flat one: over both planes' whole rise across the
                     // profiles, then cut at each.
-                    (Some((fp, tp, _)), _) => {
+                    (Some((fp, tp, _, _)), _) => {
                         let (from_lo, from_hi) = slope_rise(fp, &ss.plane, &regions, off)?;
                         let (to_lo, to_hi) = slope_rise(tp, &ss.plane, &regions, off)?;
                         let (rise_lo, rise_hi) = (from_lo.min(to_lo), from_hi.max(to_hi));
@@ -28004,8 +28072,8 @@ fn feature_tools_with_constructor(
                         extent.one_sided_direction.filter(|_| direction == crate::Direction::Symmetric && extent.distance2.is_none()),
                     )?);
                 }
-                if let Some((fp, tp, d)) = &from_to {
-                    tools = trim_between_planes(tools, fp, tp, n, d.signum())?;
+                if let Some((fp, tp, _, sign)) = &from_to {
+                    tools = trim_between_planes(tools, fp, tp, n, *sign)?;
                 } else if let Some(fp) = &from_slope {
                     let shift = off - from;
                     tools = trim_between_slopes(tools, fp, &ss.plane, lo + shift, hi + shift)?;

@@ -310,51 +310,49 @@ fn a_join_to_objects_on_both_sides_joins_both_bodies() {
     }
 }
 
-/// The second side's To Object ends on a level, so it takes a plane parallel to the sketch, a vertex
-/// or a point; a curved or slanted face is refused, not flattened (#18691). A pin 10 mm above a
-/// plate's middle goes down: the flank of a horizontal cylinder and the slope of a wedge are
-/// refused with the reason, the plate's top face is not.
+/// The second side's To Object takes a flat face at a slant, as the first side's does, but not yet a
+/// curved one, which is refused with the reason, not flattened (#18691). A pin 10 mm above the sketch
+/// planes' origin goes 5 mm up and down to the flank of a horizontal cylinder, or to the slope of a
+/// wedge. The slope is at z = -25 on the pin's axis, so the pin is 40 mm long on average:
+/// π × 2² × 40 mm³, cut along the slope from z = -25.5 to -24.5 at its rim.
 #[test]
-fn the_second_side_refuses_a_to_object_that_is_curved_or_slanted() {
-    let cases: Vec<(&str, Box<dyn Fn(&mut Session)>, serde_json::Value)> = vec![
-        (
-            "a cylinder's flank",
-            Box::new(|s: &mut Session| {
-                run(s, "sketch.create", json!({"plane":"YZ","name":"Round"}));
-                run(s, "sketch.circle.center", json!({"center":[0,-30],"radius":10}));
-                run(s, "sketch.finish", json!({}));
-                run(s, "solid.extrude", json!({"sketch":"Round","distance":40,"direction":"symmetric","name":"Target","body_name":"Target"}));
-            }),
-            json!([0, 0, -20]),
-        ),
-        (
-            "a slanted plane",
-            Box::new(|s: &mut Session| {
-                // An XZ sketch's y runs along -Z: the wedge is at Z -40 up to a slope from -30 to -20.
-                run(s, "sketch.create", json!({"plane":"XZ","name":"Wedge"}));
-                run(s, "sketch.line", json!({"points": [[-20,40],[20,40],[20,20],[-20,30]], "closed": true}));
-                run(s, "sketch.finish", json!({}));
-                run(s, "solid.extrude", json!({"sketch":"Wedge","distance":30,"direction":"symmetric","name":"Target","body_name":"Target"}));
-            }),
-            json!([0, 0, -25]),
-        ),
-    ];
-    for (what, build, pick) in cases {
-        let mut s = Session::default();
-        build(&mut s);
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what} target: {:?}", s.model.results);
-        run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":10,"name":"Above"}));
-        run(&mut s, "sketch.create", json!({"plane":"Above","name":"Pin"}));
-        run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":2}));
-        run(&mut s, "sketch.finish", json!({}));
-        let refused = s.execute("solid.extrude", &json!({"sketch":"Pin","distance":"5 mm","to2":pick,"operation":"new","name":"Pin"}));
-        let mut errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
-        errors.extend(refused.err().map(|e| e.to_string()));
-        assert!(
-            errors.iter().any(|e| e.contains("not supported yet") && e.contains("second side")),
-            "{what}: want a typed refusal naming the second side, got {errors:?}"
-        );
-    }
+fn the_second_side_runs_to_a_slanted_face_and_refuses_a_curved_one() {
+    let pin = |s: &mut Session, pick: serde_json::Value| {
+        run(s, "construct.plane.offset", json!({"base":"XY","offset":10,"name":"Above"}));
+        run(s, "sketch.create", json!({"plane":"Above","name":"Pin"}));
+        run(s, "sketch.circle.center", json!({"center":[0,0],"radius":2}));
+        run(s, "sketch.finish", json!({}));
+        s.execute("solid.extrude", &json!({"sketch":"Pin","distance":"5 mm","to2":pick,"operation":"new","name":"Pin","body_name":"Pin"}))
+    };
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"YZ","name":"Round"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,-30],"radius":10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Round","distance":40,"direction":"symmetric","name":"Target","body_name":"Target"}));
+    let refused = pin(&mut s, json!([0, 0, -20]));
+    let mut errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    errors.extend(refused.err().map(|e| e.to_string()));
+    assert!(
+        errors.iter().any(|e| e.contains("not supported yet") && e.contains("second side")),
+        "a cylinder's flank: want a typed refusal naming the second side, got {errors:?}"
+    );
+
+    let mut s = Session::default();
+    // An XZ sketch's y runs along -Z: the wedge is at Z -40 up to a slope from -30 to -20.
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"Wedge"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20,40],[20,40],[20,20],[-20,30]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Wedge","distance":30,"direction":"symmetric","name":"Target","body_name":"Target"}));
+    pin(&mut s, json!([0, 0, -25])).unwrap();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let st = s.model.state();
+    let body = &st.body("Pin").unwrap().body;
+    let volume = solidcraft_kernel::measure(body).unwrap().volume;
+    let want = std::f64::consts::PI * 4.0 * 40.0;
+    assert!((volume - want).abs() < 0.01, "{volume} mm3, want {want}");
+    let bounds = body.exact_bounds().unwrap();
+    assert!((bounds.min.z + 25.5).abs() < 1e-6 && (bounds.max.z - 15.0).abs() < 1e-6, "{bounds:?}");
 }
 
 /// Through all keeps the side a saved negative distance points to (#10415): switching an inward

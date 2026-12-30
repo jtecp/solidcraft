@@ -2492,19 +2492,45 @@ fn a_from_face_picked_again_after_a_construction_point_starts_on_the_face() {
     assert!((bottom(&mut s) - 22.5).abs() < 1e-6, "{}", bottom(&mut s));
 }
 
-/// The run between a slanted To plane and the start has no second side: two sides are refused,
-/// not dropped (#8527).
+/// To Object on a construction plane at a slant with a second side at a distance: one block from
+/// 5 below the sketch to the plane z = 20 + x / 2, over the 20 × 10 rectangle
+/// 10 × ∫₀²⁰ (20 + x / 2) dx + 20 × 10 × 5 = 6000 mm³, from z -5 to 30. The other way about, to a
+/// plane below the sketch, the second side goes up. Both follow the second distance when it is
+/// changed. It was refused.
 #[test]
-fn two_sides_to_a_slanted_construction_plane_are_refused() {
+fn two_sides_to_a_slanted_construction_plane_run_from_the_second_distance_to_it() {
+    for up in [1.0, -1.0] {
+        let mut s = base_rectangle();
+        run(
+            &mut s,
+            "construct.plane.three_points",
+            json!({"a": {"point": [0, 0, 20.0 * up]}, "b": {"point": [20, 0, 30.0 * up]}, "c": {"point": [0, 10, 20.0 * up]}, "name": "Slope"}),
+        );
+        run(&mut s, "parameters.add", json!({"name": "Back", "expression": "5 mm"}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Base", "to": {"plane": "Slope"}, "distance2": "Back", "body_name": "Post"}));
+        let span = |back: f64| if up > 0.0 { (-back, 30.0) } else { (-30.0, back) };
+        let (lo, hi) = span(5.0);
+        assert_block(&mut s, "Post", (6000.0, lo, hi));
+        run(&mut s, "parameters.change", json!({"name": "Back", "expression": "8 mm"}));
+        let (lo, hi) = span(8.0);
+        assert_block(&mut s, "Post", (6600.0, lo, hi));
+    }
+}
+
+/// Through All has no reading with the other side to a plane at a slant yet: refused, not dropped
+/// (#8527).
+#[test]
+fn a_through_all_side_beside_a_slanted_to_plane_is_refused() {
     let mut s = base_rectangle();
     run(
         &mut s,
         "construct.plane.three_points",
         json!({"a": {"point": [0, 0, 20]}, "b": {"point": [20, 0, 30]}, "c": {"point": [0, 10, 20]}, "name": "Slope"}),
     );
-    let p = json!({"sketch": "Base", "to": {"plane": "Slope"}, "distance2": 5});
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 80, "corner": [-10, -15, -40], "body_name": "Block"}));
+    let p = json!({"sketch": "Base", "to": {"plane": "Slope"}, "through_all2": true, "operation": "cut", "targets": ["Block"]});
     let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(e.contains("two sides with a plane at a slant"), "{e}");
+    assert!(e.contains("one side Through All and the other to a plane at a slant"), "{e}");
 }
 
 /// `base_rectangle` with a parameter `B` (-15 mm) for a level below the sketch.
@@ -2594,19 +2620,53 @@ fn an_edit_that_sends_the_stored_to2_point_keeps_the_plane() {
     assert_block(&mut s, "Post", (20.0 * 10.0 * 42.0, -30.0, 12.0));
 }
 
-/// The second side ends on a level, so a plane at a slant to the sketch is refused for it, as a
-/// slanted face is (#8527).
+/// The second side's To Object on a plane at a slant cuts that end along it, as the first side's
+/// does: from z = x / 2 - 20 up to a distance of 10, to the plane z = 20 + x / 2, and with the
+/// sides the other way about. Over the 20 × 10 rectangle 10 × ∫₀²⁰ (30 - x / 2) dx = 5000 mm³
+/// and 20 × 10 × 40 = 8000 mm³. It was refused (#8527).
 #[test]
-fn the_second_side_to_a_slanted_construction_plane_is_refused() {
+fn the_second_side_to_a_slanted_construction_plane_cuts_that_end_along_it() {
+    for (params, block) in [
+        (json!({"distance": 10, "to2": {"plane": "Under"}}), (5000.0, -20.0, 10.0)),
+        (json!({"direction": "negative", "distance": -10, "to2": {"plane": "Under"}}), (5000.0, -20.0, 10.0)),
+        (json!({"to": {"plane": "Over"}, "to2": {"plane": "Under"}}), (8000.0, -20.0, 30.0)),
+        (json!({"to": {"plane": "Under"}, "to2": {"plane": "Over"}}), (8000.0, -20.0, 30.0)),
+        (json!({"to": {"plane": "Under"}, "to2": {"plane": "Lid"}}), (5000.0, -20.0, 10.0)),
+        // A plane through the sketch's own, z = x / 2 - 5, level with it in the profile's middle:
+        // 10 × ∫₀²⁰ (15 - x / 2) dx = 2000 mm³.
+        (json!({"to": {"plane": "Across"}, "to2": {"plane": "Lid"}}), (2000.0, -5.0, 10.0)),
+    ] {
+        let mut s = base_rectangle();
+        for (name, z) in [("Under", -20), ("Over", 20), ("Across", -5)] {
+            run(
+                &mut s,
+                "construct.plane.three_points",
+                json!({"a": {"point": [0, 0, z]}, "b": {"point": [20, 0, z + 10]}, "c": {"point": [0, 10, z]}, "name": name}),
+            );
+        }
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Lid"}));
+        let mut p = json!({"sketch": "Base", "body_name": "Post"});
+        p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+        run(&mut s, "solid.extrude", p);
+        assert_block(&mut s, "Post", block);
+    }
+}
+
+/// Two sides to planes at a slant that cross over the profile are refused, not cut short: the
+/// plane z = x - 10 meets the second side's z = 0.5 x - 6 at x = 8, inside the rectangle.
+#[test]
+fn two_sides_whose_end_planes_cross_over_the_profile_are_refused() {
     let mut s = base_rectangle();
-    run(
-        &mut s,
-        "construct.plane.three_points",
-        json!({"a": {"point": [0, 0, -20]}, "b": {"point": [20, 0, -10]}, "c": {"point": [0, 10, -20]}, "name": "Slope"}),
-    );
-    let p = json!({"sketch": "Base", "distance": 10, "to2": {"plane": "Slope"}});
+    for (name, z, rise) in [("Steep", -10, 20), ("Flat", -6, 10)] {
+        run(
+            &mut s,
+            "construct.plane.three_points",
+            json!({"a": {"point": [0, 0, z]}, "b": {"point": [20, 0, z + rise]}, "c": {"point": [0, 10, z]}, "name": name}),
+        );
+    }
+    let p = json!({"sketch": "Base", "to": {"plane": "Steep"}, "to2": {"plane": "Flat"}});
     let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(e.contains("not supported yet") && e.contains("not parallel to the sketch"), "{e}");
+    assert!(e.contains("cross over the profile"), "{e}");
 }
 
 /// The Extend the To face option. A bar along X (radius 10, its axis at z 30, x -20 to 20),
