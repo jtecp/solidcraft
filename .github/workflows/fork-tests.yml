@@ -37,7 +37,7 @@ jobs:
           - name: Kernel, blend crate
             run: cd solidcore && cargo test --config 'profile.dev.opt-level=1' -p solidcore-blend --no-fail-fast
           - name: Kernel, chamfer tests
-            run: cd solidcore && cargo test --config 'profile.dev.opt-level=1' --config 'profile.dev.debug=0' -p solidcore --test blend --no-fail-fast
+            run: cd solidcore && cargo test --config 'profile.dev.opt-level=1' --config 'profile.dev.debug=0' -p solidcore --test blend --no-fail-fast -- chamfer
           - name: Import and export
             run: cargo test --profile ci -p solidcraft-io --lib --no-fail-fast
           - name: Configurations and fillets in the engine
