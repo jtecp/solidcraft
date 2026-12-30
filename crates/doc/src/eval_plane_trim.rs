@@ -59,7 +59,7 @@ pub(super) fn cells(
         let mut next = Vec::new();
         for (sides, before) in cells {
             for positive in [true, false] {
-                if let Some(after) = half_space_traced(&before, &plane, positive, &cap)? {
+                if let Some(after) = half_space_traced(&before, &plane, positive, &cap, &[])? {
                     if next.len() == MAX_PIECES {
                         return Err(too_many_pieces());
                     }

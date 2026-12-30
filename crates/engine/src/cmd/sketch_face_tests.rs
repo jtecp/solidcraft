@@ -1861,3 +1861,61 @@ fn sketch_on_a_flat_wall_of_a_cornered_sweep() {
     run(&mut s, "sketch.finish", json!({}));
     assert_eq!(run(&mut s, "sketch.create", json!({"plane": exact}))["attachment"], "exact_face");
 }
+
+/// An extrusion To Object keeps its caps when the plane it ends on tilts, or comes back parallel to
+/// the sketch: a sketch on the start cap, and a round along its rim, stay on it, and so does one on
+/// the end cap of a tilted plane that comes back. The start cap's name changed with the tilt, so
+/// they were lost. A 10 mm square run to a plane 20 mm up,
+/// turned about its x axis line: 10 × ∫₀¹⁰ (20 + y tan a) dy = 2000 + 500 tan a mm³. The round of
+/// 1 mm along a 10 mm edge takes 10 × (1 - π / 4) mm³ off.
+#[test]
+fn the_caps_of_an_extrude_to_a_plane_that_tilts_keep_their_sketches_and_rounds() {
+    let pi = std::f64::consts::PI;
+    for (from, to) in [(0.0_f64, 20.0_f64), (20.0, 0.0), (0.0, -20.0)] {
+        for (way, on) in [(1.0, "start"), (-1.0, "start"), (1.0, "end"), (1.0, "round")] {
+            // A sketch on an end cap parallel to the sketch has no frame on the tilted one yet.
+            if on == "end" && from == 0.0 {
+                continue;
+            }
+            let case = format!("{from} to {to} deg, {on}, way {way}");
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "Tilt", "expression": format!("{from} deg")}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20.0 * way, "name": "Level"}));
+            run(&mut s, "sketch.create", json!({"plane": "Level", "name": "Axis"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "construct.plane.at_angle",
+                json!({"axis": {"sketch": "Axis", "curve": "l1"}, "base": "Level", "angle": "Tilt", "through_axis": true, "name": "End"}),
+            );
+            run(&mut s, "solid.extrude", json!({"sketch": "Base", "to": {"plane": "End"}, "operation": "new", "body_name": "Block"}));
+            let mut round = 0.0;
+            if on == "round" {
+                run(&mut s, "solid.fillet", json!({"edges": [[5, 0, 0]], "radius": 1}));
+                round = 10.0 * (1.0 - pi / 4.0);
+            } else {
+                let z = if on == "start" { 0.0 } else { way * 20.0 + 5.0 * from.to_radians().tan() };
+                run(&mut s, "sketch.create", json!({"plane": {"face": [5, 5, z]}, "name": "Mark"}));
+                run(&mut s, "sketch.circle.center", json!({"center": [5, 5], "radius": 2}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"sketch": "Mark", "distance": 3, "operation": "new", "body_name": "Peg"}));
+            }
+            run(&mut s, "parameters.change", json!({"name": "Tilt", "expression": format!("{to} deg")}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{case}: {:?}", s.model.results);
+            let st = s.model.state();
+            let volume = |name: &str| solidcraft_kernel::measure(&st.body(name).unwrap().body).unwrap().volume;
+            let want = 2000.0 + way * 500.0 * to.to_radians().tan() - round;
+            assert!((volume("Block") - want).abs() < 0.01, "{case}: {} mm3, want {want}", volume("Block"));
+            if on != "round" {
+                assert!((volume("Peg") - 12.0 * pi).abs() < 0.01, "{case}: {} mm3", volume("Peg"));
+                let normal = st.sketches.iter().find(|x| x.name == "Mark").unwrap().plane.normal();
+                let tilt = if on == "start" { 1.0 } else { to.to_radians().cos() };
+                assert!((normal.z.abs() - tilt).abs() < 1e-9, "{case}: {normal:?}");
+            }
+        }
+    }
+}

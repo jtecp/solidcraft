@@ -56,6 +56,9 @@ curve the profile segment lies on exactly; nothing is sampled.
   face finds it moved, as after Offset Face. Only when the cap is one whole face of the result and
   no other face has the name or is another piece of the pushed face; an extrude with a start offset, to two sides, as a new body or as a
   thin wall pushes no face.
+- **Extrude To Object** on a plane at a slant names its caps `bottom` and `top`, where a plane parallel
+  to the sketch gives a cap on the sketch plane the name `start`. Either way that cap answers to both
+  names, so a sketch or an edge on it stays when the plane tilts.
 - **Edges** are named by the faces they separate, `<face A>|<face B>`, `~k` when several edges run
   between the same two faces (numbered by where they lie; a reference by such a number is
   reported when only geometry confirms it).

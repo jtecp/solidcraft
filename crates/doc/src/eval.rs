@@ -26336,6 +26336,9 @@ pub(crate) const SHARED_CAP_ROLE: &str = "cap:shared:";
 #[derive(Clone, Copy)]
 enum CapRoles {
     ByHeight,
+    /// By height, for one side To Object: the cap on the sketch plane also answers to the name it has
+    /// while the To plane is at a slant ([`trim_between_planes`]).
+    ToObject,
     TwoSided,
     Named([&'static str; 2]),
 }
@@ -26357,7 +26360,7 @@ fn extrude_cap_names(
     let caps = match cap_roles {
         CapRoles::TwoSided => [Some("bottom".to_string()), Some("top".to_string())],
         CapRoles::Named([a, b]) => [Some(a.to_string()), Some(b.to_string())],
-        CapRoles::ByHeight => [Some(crate::lineage::extrude_cap_role(lo)), Some(crate::lineage::extrude_cap_role(hi))],
+        CapRoles::ByHeight | CapRoles::ToObject => [Some(crate::lineage::extrude_cap_role(lo)), Some(crate::lineage::extrude_cap_role(hi))],
     };
     // An extrude that spans its sketch plane (symmetric) has no cap on it. One made from a
     // one-sided extrude knows the way that one went ([`crate::Extent::one_sided_direction`]):
@@ -26379,9 +26382,16 @@ fn extrude_cap_names(
     // end it closes instead (T-1986). Every such cap answers to it, wherever its start lies, so
     // the attachment still finds the cap when an edit moves the offset across the sketch plane.
     // The caps' own names stay as they were.
-    if matches!(cap_roles, CapRoles::ByHeight) {
+    if matches!(cap_roles, CapRoles::ByHeight | CapRoles::ToObject) {
         for (names, end) in cap_synonyms.iter_mut().zip(["cap:low", "cap:high"]) {
             names.push(end.to_string());
+        }
+    }
+    if matches!(cap_roles, CapRoles::ToObject) {
+        for ((names, cap), slanted) in cap_synonyms.iter_mut().zip(&caps).zip(["bottom", "top"]) {
+            if cap.as_deref() == Some("start") {
+                names.push(slanted.to_string());
+            }
         }
     }
     // Designs up to format 51 named a two-sided extrude's caps by their height too, so where both
@@ -28060,7 +28070,11 @@ fn feature_tools_with_constructor(
                 };
                 extrude_within_reach([run_lo + off, run_hi + off])?;
                 for r in &regions {
-                    let cap_roles = if extent.distance2.is_some() { CapRoles::TwoSided } else { CapRoles::ByHeight };
+                    let cap_roles = match (&extent.distance2, extent.to) {
+                        (Some(_), _) => CapRoles::TwoSided,
+                        (None, Some(_)) => CapRoles::ToObject,
+                        (None, None) => CapRoles::ByHeight,
+                    };
                     tools.extend(centered_extrude(
                         &ss.plane,
                         r,
@@ -28073,7 +28087,10 @@ fn feature_tools_with_constructor(
                     )?);
                 }
                 if let Some((fp, tp, _, sign)) = &from_to {
-                    tools = trim_between_planes(tools, fp, tp, n, *sign)?;
+                    // One side from a level to a plane at a slant: the level's cap keeps the names it has
+                    // where that plane is parallel to the sketch.
+                    let start = (from_slope.is_none() && extent.distance2.is_none()).then_some(off);
+                    tools = trim_between_planes(tools, fp, tp, n, *sign, start)?;
                 } else if let Some(fp) = &from_slope {
                     let shift = off - from;
                     tools = trim_between_slopes(tools, fp, &ss.plane, lo + shift, hi + shift)?;
@@ -41177,8 +41194,8 @@ fn trim_between_slopes(tools: Vec<Traced>, slope: &Plane, plane: &Plane, lo: f64
     for t in &tools {
         // The two ends are named as a two-sided extrude's caps are, by the end they close:
         // both may lie on one side of the sketch plane, so their height can't tell them apart.
-        let Some(above) = half_space_traced(t, &bottom, past_bottom, "bottom")? else { continue };
-        if let Some(part) = half_space_traced(&above, &top, short_of_top, "top")? {
+        let Some(above) = half_space_traced(t, &bottom, past_bottom, "bottom", &[])? else { continue };
+        if let Some(part) = half_space_traced(&above, &top, short_of_top, "top", &[])? {
             out.push(part);
         }
     }
@@ -41191,14 +41208,26 @@ fn trim_between_slopes(tools: Vec<Traced>, slope: &Plane, plane: &Plane, lo: f64
 /// Each tool's part past `from` and short of `to` along `n` times `sign` (the way the extrude
 /// runs; `n` is the sketch's normal): an extrude From one flat face To another (#18825). The ends
 /// are named as [`trim_between_slopes`] names them, `bottom` the one lower along `n`. Each cut
-/// keeps the side of its plane [`kernel::slab_sides`] gives.
-fn trim_between_planes(tools: Vec<Traced>, from: &Plane, to: &Plane, n: Vec3, sign: f64) -> Result<Vec<Traced>> {
+/// keeps the side of its plane [`kernel::slab_sides`] gives. With `start`, the level along `n` a
+/// one-sided extrude starts at, each end also answers to the names [`extrude_cap_names`] gives it
+/// where both planes are parallel to the sketch: the end it closes, and `start` on the sketch
+/// plane. So a sketch or an edge on a cap keeps it when the To plane tilts.
+fn trim_between_planes(tools: Vec<Traced>, from: &Plane, to: &Plane, n: Vec3, sign: f64, start: Option<f64>) -> Result<Vec<Traced>> {
     let (past_from, short_of_to) = kernel::slab_sides(n * sign, from, to)?;
     let (from_cap, to_cap) = if sign > 0.0 { ("bottom", "top") } else { ("top", "bottom") };
+    let (mut from_also, mut to_also) = (Vec::new(), Vec::new());
+    if let Some(level) = start {
+        let (from_end, to_end) = if sign > 0.0 { ("cap:low", "cap:high") } else { ("cap:high", "cap:low") };
+        from_also.push(from_end);
+        to_also.push(to_end);
+        if crate::lineage::extrude_cap_role(level) == "start" {
+            from_also.push("start");
+        }
+    }
     let mut out = Vec::new();
     for t in &tools {
-        let Some(past) = half_space_traced(t, from, past_from, from_cap)? else { continue };
-        if let Some(part) = half_space_traced(&past, to, short_of_to, to_cap)? {
+        let Some(past) = half_space_traced(t, from, past_from, from_cap, &from_also)? else { continue };
+        if let Some(part) = half_space_traced(&past, to, short_of_to, to_cap, &to_also)? {
             out.push(part);
         }
     }
@@ -41227,19 +41256,20 @@ fn level_on(plane: &Plane, centre: Vec3, face_plane: &Plane) -> Result<f64> {
 
 /// `input`'s part on one side of `plane` ([`kernel::half_space`]), its history carried through
 /// the cut: the part's faces of `input` keep their roles, and its face in the plane takes the
-/// role `cap`, as a cap of the extrude the part ends.
-fn half_space_traced(input: &Traced, plane: &Plane, positive: bool, cap: &str) -> Result<Option<Traced>> {
-    half_cut_traced(input, positive, cap, kernel::half_space(&input.body, plane, positive)?)
+/// role `cap`, as a cap of the extrude the part ends, and answers to the roles `also` too.
+fn half_space_traced(input: &Traced, plane: &Plane, positive: bool, cap: &str, also: &[&str]) -> Result<Option<Traced>> {
+    half_cut_traced(input, positive, cap, also, kernel::half_space(&input.body, plane, positive)?)
 }
 
 /// [`half_space_traced`] for a cut already made: `part` of `input` and the box `tool` it was cut
 /// with, on the `positive` side of the box's cap named `cap`.
-fn half_cut_traced(input: &Traced, positive: bool, cap: &str, (part, tool): (Option<Body>, Body)) -> Result<Option<Traced>> {
+fn half_cut_traced(input: &Traced, positive: bool, cap: &str, also: &[&str], (part, tool): (Option<Body>, Body)) -> Result<Option<Traced>> {
     let Some(part) = part else { return Ok(None) };
     // The box's cap in the plane: its start cap on the positive side, its end cap on the other.
     let cap = Some(cap.to_string());
-    let caps = if positive { [cap, None] } else { [None, cap] };
-    let tool = crate::lineage::ProfileRoles { sketch: None, region: None, caps, cap_synonyms: Default::default(), thin: None }.tool(tool, None);
+    let also: Vec<String> = also.iter().map(|name| name.to_string()).collect();
+    let (caps, cap_synonyms) = if positive { ([cap, None], [also, Vec::new()]) } else { ([None, cap], [Vec::new(), also]) };
+    let tool = crate::lineage::ProfileRoles { sketch: None, region: None, caps, cap_synonyms, thin: None }.tool(tool, None);
     Ok(Some(Traced::step(part, &[input, &tool])))
 }
 
@@ -41304,7 +41334,7 @@ fn revolve_to_plane(
             // The box is sized from the revolved body alone, so a plane whose origin is far away
             // still cuts it; a split keeps its own box (`kernel::half_space`).
             let cut = kernel::half_space_body_sized(&tool.body, target, start_positive)?;
-            let trimmed = half_cut_traced(&tool, start_positive, "end", cut)?.ok_or_else(too_close)?;
+            let trimmed = half_cut_traced(&tool, start_positive, "end", &[], cut)?.ok_or_else(too_close)?;
             if !kernel::has_cap_at(&trimmed.body, target, 0.0, tool.body.size()) {
                 return Err(misses());
             }
@@ -41383,7 +41413,7 @@ fn trim_to_plane(tools: Vec<Traced>, face_plane: &Plane, plane: &Plane, start: f
     let cap = crate::lineage::extrude_cap_role(far);
     let mut out = Vec::new();
     for t in &tools {
-        if let Some(part) = half_space_traced(t, face_plane, positive, &cap)? {
+        if let Some(part) = half_space_traced(t, face_plane, positive, &cap, &[])? {
             if kernel::has_cap_at(&part.body, plane, far, far - start) {
                 return Err(DocError::Invalid("the profile reaches past the To face".into()));
             }
