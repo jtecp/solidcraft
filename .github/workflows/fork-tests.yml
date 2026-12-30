@@ -1,0 +1,52 @@
+# For a fork only: the tests around this branch's changes, on GitHub's own runners. Never part of a
+# pull request; upstream's ci.yml runs everything there.
+name: Fork tests
+
+on:
+  push:
+    branches: ["claude/project-thread-6n5lgs"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # 16 GB of memory: one large crate at a time
+  CARGO_BUILD_JOBS: 1
+  CARGO_PROFILE_CI_DEBUG: "none"
+  CARGO_PROFILE_DEV_DEBUG: "none"
+
+jobs:
+  tests:
+    name: ${{ matrix.name }}
+    if: github.repository_owner != 'tangency-labs'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Kernel, rounds and chamfers
+            run: cd solidcore && cargo test --config 'profile.dev.opt-level=1' -p solidcore-ops --tests --no-fail-fast -- blend
+          - name: Kernel, blend crate
+            run: cd solidcore && cargo test --config 'profile.dev.opt-level=1' -p solidcore-blend --no-fail-fast
+          - name: Import and export
+            run: cargo test --profile ci -p solidcraft-io --lib --no-fail-fast
+          - name: Configurations and fillets in the engine
+            run: cargo test --profile ci -p solidcraft-engine --lib --no-fail-fast -- config fillet blend
+          - name: Lints
+            run: cargo fmt --all --check && cargo clippy --profile ci -p solidcraft-io -p solidcraft-engine --all-targets -- -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - run: ${{ matrix.run }}
