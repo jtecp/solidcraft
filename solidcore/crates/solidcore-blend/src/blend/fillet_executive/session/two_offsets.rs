@@ -2746,7 +2746,7 @@ impl FilletSession<'_> {
                 asked
             };
             let mut section_feet = None;
-            let mut section_exact = false;
+            let section_exact;
             let curved = {
                 let own = wedges.get(index).copied().unwrap_or(f64::NAN);
                 let target: &mut crate::Brep = &mut *self.objects.target;
