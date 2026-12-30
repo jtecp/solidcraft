@@ -2652,6 +2652,34 @@ fn the_second_side_to_a_slanted_construction_plane_cuts_that_end_along_it() {
     }
 }
 
+/// A chamfer beside a curved wall is a flat face at a slant, so a side runs to its plane, past
+/// the chamfer's own edges too. The bar along Y is the circle of radius 10 about the Y axis under
+/// a flat top at z = 6, their edge at x = 8 chamfered 2 mm along the flat and 2 mm (a chord of the
+/// circle) down the wall: its plane goes through (6, 6) and the circle's point `2 asin(1/10)`
+/// round from the edge. Over the rectangle 5 <= x <= 9 the plane's mean height is that at x = 7.
+#[test]
+fn the_second_side_runs_to_the_plane_of_a_chamfer_beside_a_curved_wall() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Section"}));
+    // (an XZ sketch's y runs along -Z)
+    run(&mut s, "sketch.line", json!({"points": [[-8, -6], [8, -6]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [8, -6], "through": [0, 10], "end": [-8, -6]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Section", "distance": 30, "direction": "symmetric", "body_name": "Bar"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[8, 0, 6]], "distance": 2, "body": "Bar"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Above"}));
+    run(&mut s, "sketch.create", json!({"plane": "Above", "name": "Foot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, -1], "p1": [9, 1]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    let turn = 6.0_f64.det_atan2(8.0) - 2.0 * 0.1_f64.det_asin();
+    let (x, z) = (10.0 * turn.det_cos(), 10.0 * turn.det_sin());
+    let at = |u: f64| 6.0 + (z - 6.0) * (u - 6.0) / (x - 6.0);
+    let mid = (6.0 + x) / 2.0;
+    run(&mut s, "solid.extrude", json!({"sketch": "Foot", "distance": 5, "to2": [mid, 0, at(mid)], "operation": "new", "body_name": "Post"}));
+    assert_block(&mut s, "Post", (4.0 * 2.0 * (25.0 - at(7.0)), at(9.0), 25.0));
+}
+
 /// Two sides to planes at a slant that cross over the profile are refused, not cut short: the
 /// plane z = x - 10 meets the second side's z = 0.5 x - 6 at x = 8, inside the rectangle.
 #[test]

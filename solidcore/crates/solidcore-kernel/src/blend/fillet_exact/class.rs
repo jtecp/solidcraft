@@ -1828,20 +1828,36 @@ pub fn meridians_cross(a: Meridian, b: Meridian) -> Vec<Point2> {
     }
 }
 
-/// Not the fork (#2486): the plane a chamfer between two planes lies on, from its offsets
-/// alone: the plane through the feet, on the two faces, of the line the offsets meet in
-/// (its unit normal `d x (F_2 - F_1)`). `None` for a blend that is not a line spine
-/// between planes, or feet that coincide.
+/// Not the fork: whether a chamfer of this blend is the plane swept by one chord: a line
+/// spine between planes and cylinders along it. The section is then the same all along the
+/// spine, so both rails are lines parallel to it and the chord between them sweeps a plane.
 #[must_use]
-pub fn chord_implicit(blend: &ExactBlend) -> Option<crate::surface::implicit::Implicit> {
-    let planes = blend.faces.iter().all(|f| f.kind == QuadricKind::Plane);
-    if blend.spine != BlendSpine::Line || !planes {
+pub fn has_line_chord(blend: &ExactBlend) -> bool {
+    blend.spine == BlendSpine::Line
+        && blend
+            .faces
+            .iter()
+            .all(|f| matches!(f.kind, QuadricKind::Plane | QuadricKind::Cylinder))
+}
+
+/// The feet, on the two faces, of the line a chamfer's offsets meet in ([`has_line_chord`]);
+/// `None` for another blend, or a line on a cylinder's axis.
+fn line_chord_feet(blend: &ExactBlend) -> Option<[Point3; 2]> {
+    if !has_line_chord(blend) {
         return None;
     }
-    let (p, d) = (blend.point, blend.dir);
     let [a, b] = &blend.faces;
-    let foot = |f: &BlendQuadric| p - f.dir * (p - f.point).dot(f.dir);
-    let (f1, f2) = (foot(a), foot(b));
+    Some([a.foot(blend.point)?, b.foot(blend.point)?])
+}
+
+/// Not the fork (#2486): the plane a chamfer along a straight spine lies on, from its
+/// offsets alone: the plane through the feet, on the two faces, of the line the offsets
+/// meet in (its unit normal `d x (F_2 - F_1)`). `None` for a blend that is not a line spine
+/// between planes and cylinders ([`has_line_chord`]), or feet that coincide.
+#[must_use]
+pub fn chord_implicit(blend: &ExactBlend) -> Option<crate::surface::implicit::Implicit> {
+    let [f1, f2] = line_chord_feet(blend)?;
+    let d = blend.dir;
     let normal = d.cross(f2 - f1).unitize().ok()?;
     Some(crate::surface::implicit::Implicit::Plane { origin: f1, normal })
 }
@@ -1967,9 +1983,7 @@ pub fn arc_section_implicit(
         return Some(plane);
     }
     let (p, d) = (blend.point, blend.dir);
-    let [a, b] = &blend.faces;
-    let foot = |f: &BlendQuadric| p - f.dir * (p - f.point).dot(f.dir);
-    let (f1, f2) = (foot(a), foot(b));
+    let [f1, f2] = line_chord_feet(blend)?;
     let chord = f2 - f1;
     let c = chord.length();
     let middle = f1 + chord * 0.5;

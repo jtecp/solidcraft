@@ -114,8 +114,9 @@ vanishes, and each coefficient is checked against the rounding of computing it (
 Fixed-radius rolling-ball rounds of the configurations Dahl and Krasauskas classify are rational
 [2, 12]. `ExactClass` (`surface/procedural_blend/exact.rs`) names them: `Line` (the cylinder about
 a straight spine), `Circle` (the section turned about a common axis), `Point` (a piece of the
-ball), `Chord` (a chamfer between planes: the plane through the feet; with a sagitta, a weld bead's
-arc: the circular cylinder through the feet's lines, `fillet_exact::arc_section_implicit`), `Conic`, `ConicPair` and
+ball), `Chord` (a chamfer between planes, or beside a cylinder along the edge: the plane through
+the feet; with a sagitta, a weld bead's arc: the circular cylinder through the feet's lines,
+`fillet_exact::arc_section_implicit`), `Conic`, `ConicPair` and
 `NodalQuartic` (canal surfaces on those spines). `ExactClass::of_spine` maps the classifier's
 `BlendSpine`; `BlendSpine::Traced` has no exact class and is built as a procedural blend.
 

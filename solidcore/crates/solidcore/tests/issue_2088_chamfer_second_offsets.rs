@@ -333,3 +333,103 @@ fn issue_2486_chord_chamfers_of_a_cube_are_chords_by_their_definitions() {
     // twelve prisms of 20 x d^2 / 2, d = 1/sqrt 2, each corner giving back 3 d^3 / 4
     assert_close(volume(&k, &mut b), 7940.0 + 1.5 * std::f64::consts::SQRT_2);
 }
+
+/// A chamfer along the straight edge where a flat meets a cylinder's side: both rails are
+/// lines along the edge, so the face is the plane through them, a `Plane` that keeps the
+/// chord's definition as a chamfer between two planes does, on a wall bulging out or in.
+///
+/// The flat `x = 4` meets the cylinder of radius 10 about z at `E = (4, sqrt 84)`. A
+/// distance is the straight line from the edge to its foot: on the flat `(4, sqrt 84 -+ d)`,
+/// on the wall the chord `d` of the circle, `2 asin(d / 20)` round from the edge. The body
+/// loses the triangle of the edge and the two feet, and the circle's segment over the wall's
+/// chord where the wall bulges out, or gives it back where it bulges in, over the height.
+#[test]
+fn a_chamfer_beside_a_cylinder_along_the_edge_is_a_plane_by_its_definition() {
+    use solidcore::boolean::api_brep::boolean_intersection;
+    use solidcore::math::det::{acos, asin, cos, sin};
+    use solidcore::primitive::api_primitives::create_cylinder;
+    use solidcore::surface::surface::SurfaceKind;
+    let (r, x, h) = (10.0_f64, 4.0_f64, 10.0_f64);
+    let y = (r * r - x * x).sqrt();
+    let p = Point3::new;
+    // (the body, which way the flat and the wall run from the edge, the wall's bulge)
+    for (what, flat, round, bulge) in [
+        ("the part of the cylinder past the flat", -1.0, -1.0, 1.0),
+        ("the part of the cylinder before the flat", -1.0, 1.0, 1.0),
+        ("a block round the cylinder", 1.0, -1.0, -1.0),
+    ] {
+        for sizes in [[1.0, 1.0], [1.0, 2.0], [2.0, 0.5]] {
+            let case = format!("{what}, {sizes:?}");
+            let mut k = definition_kernel();
+            let rod = create_cylinder(&mut k, p(0.0, 0.0, 0.0), r, h).unwrap();
+            let mut b = if bulge < 0.0 {
+                let block = create_box(&mut k, p(x, -5.0, 0.0), 20.0, 20.0, h).unwrap();
+                boolean_difference(&mut k, block, rod).unwrap()
+            } else if round < 0.0 {
+                let past = create_box(&mut k, p(x, -20.0, -1.0), 20.0, 40.0, h + 2.0).unwrap();
+                boolean_intersection(&mut k, rod, past).unwrap()
+            } else {
+                let past = create_box(&mut k, p(x, -20.0, -1.0), 20.0, 40.0, h + 2.0).unwrap();
+                boolean_difference(&mut k, rod, past).unwrap()
+            };
+            b.refresh_cached_topology();
+            let before = volume(&k, &mut b);
+            let e = b
+                .edges()
+                .ids()
+                .find(|&e| {
+                    let (s, t) = edge::start_end_vertices(&b, e).unwrap();
+                    [s, t].into_iter().all(|v| {
+                        let q = vertex::point(&b, v.unwrap()).unwrap();
+                        (q.x - x).abs() < 1e-9 && (q.y - y).abs() < 1e-9
+                    })
+                })
+                .unwrap();
+            // the sizes along the flat and along the wall, in the supports' order
+            let first = edge::blend_edgeuse(&k, &mut b, e).unwrap().unwrap();
+            let first = eu1::face(&b, first).unwrap().unwrap();
+            let first = b.face(first).unwrap().surface.as_ref().unwrap();
+            let flat_first = matches!(first.kind(), SurfaceKind::Plane(_));
+            let [d, dw] = sizes;
+            let asked = if flat_first { [d, dw] } else { [dw, d] };
+            {
+                let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+                s.prepare_chamfers(&k, &[e], &[ChamferSize::Distances(asked)])
+                    .unwrap();
+                s.create_corners(&k, None).unwrap();
+                s.do_filleting(&mut k, None).unwrap();
+            }
+            b.refresh_cached_topology();
+
+            let turn = 2.0 * asin(dw / (2.0 * r));
+            let at = acos(x / r) + round * turn;
+            let (foot, wall) = (p(x, y + flat * d, 0.0), p(r * cos(at), r * sin(at), 0.0));
+            let defs = definitions(&b);
+            assert_eq!(defs.len(), 1, "{case}: one chamfer face");
+            let s = &defs[0];
+            assert!(matches!(s.kind(), SurfaceKind::Plane(_)), "{case}");
+            chord_of(s);
+            let n = (wall - foot)
+                .cross(Vec3::new(0.0, 0.0, 1.0))
+                .unitize()
+                .unwrap();
+            let uv = s.natural_uv_domain_with_nurb(&k).unwrap();
+            for (i, j) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                let q = s.evaluate_point(&k, uv.evaluate(i, j)).unwrap();
+                let off = (q - foot).dot(n).abs();
+                assert!(off <= 1e-12, "{case}: {off} off the plane of the feet");
+            }
+            // the record round trips, and the plane certifies against its supports again
+            let rec = exact_to_record(&k, s).unwrap();
+            let back = exact_rebuild(&k, &rec).unwrap();
+            assert_eq!(exact_to_record(&k, &back).unwrap(), rec, "{case}");
+
+            let (u, v) = (foot - p(x, y, 0.0), wall - p(x, y, 0.0));
+            let triangle = 0.5 * u.cross(v).length();
+            let segment = 0.5 * r * r * (turn - sin(turn));
+            let want = before - h * (triangle + bulge * segment);
+            let got = volume(&k, &mut b);
+            assert!((got - want).abs() <= 1e-9 * want, "{case}: {got} vs {want}");
+        }
+    }
+}
