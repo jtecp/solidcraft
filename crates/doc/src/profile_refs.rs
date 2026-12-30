@@ -201,7 +201,7 @@ fn whole_profile_indices_lenient(
         if solidcraft_sketch::profile_by_curves(&ss.profiles, &identity.outer).is_ok() {
             return Err(DocError::Unknown(format!("complete source profile in {}", ss.name)));
         }
-        let Some((found, note)) = fallback_loop(ss, &identity.outer, &StaysOut::default()) else {
+        let Some((found, note)) = fallback_loop(ss, &identity.outer, None, &StaysOut::default()) else {
             return Err(DocError::Unknown(format!("complete source profile in {}", ss.name)));
         };
         if !identity.holes.is_empty() {
@@ -794,7 +794,9 @@ fn quoted(ids: &[String]) -> String {
 ///    ([`without_outlines`]).
 /// 2. Otherwise the profile whose outer loop shares the most of its curves, at least half of
 ///    them; a tie goes to the one with the fewest curves the loop did not have, and a tie left
-///    after that is not guessed.
+///    after that is not guessed. Where `sided`, the sides of the curves the pick lay on, is saved,
+///    a profile across one of them is a neighbour of the picked region: it is taken only when no
+///    profile on the saved sides can be.
 ///
 /// Analytic loops (lines, arcs and circles only) may list a curve more than once, as the pieces a
 /// circle was cut into when the loop was saved; the repeats are one curve here, since a sketch
@@ -808,7 +810,7 @@ fn quoted(ids: &[String]) -> String {
 /// [`same_curve_runs`]); a loop with no offset output that names its free curves once each
 /// (a pick whose curves alone named its profile, or a curve list given by command) falls back as
 /// an analytic one does.
-fn fallback_loop(ss: &SolvedSketch, curves: &[String], out: &StaysOut) -> Option<(Vec<usize>, String)> {
+fn fallback_loop(ss: &SolvedSketch, curves: &[String], sided: Option<&[SidedCurve]>, out: &StaysOut) -> Option<(Vec<usize>, String)> {
     let sketch = &ss.sketch;
     let analytic_loop = is_analytic_loop(sketch, curves);
     let deduped: Vec<String> = if analytic_loop {
@@ -857,17 +859,26 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], out: &StaysOut) -> Option
     let count = |profile: &solidcraft_sketch::Profile, inside: bool| {
         profile.outer_curves.iter().map(String::as_str).filter(|id| stored.contains(id) == inside).collect::<BTreeSet<_>>().len()
     };
-    let best = ss.profiles.iter().map(|profile| count(profile, true)).max()?;
-    if best == 0 || best.saturating_mul(2) < stored.len() {
-        return None;
-    }
-    let tied: Vec<&solidcraft_sketch::Profile> = ss.profiles.iter().filter(|profile| count(profile, true) == best).collect();
-    let fewest = tied.iter().map(|profile| count(profile, false)).min()?;
-    let mut chosen = ss.profiles.iter().enumerate().filter(|(_, profile)| count(profile, true) == best && count(profile, false) == fewest);
-    let (index, profile) = chosen.next()?;
-    if chosen.next().is_some() {
-        return None;
-    }
+    let enough: Vec<(usize, &solidcraft_sketch::Profile, usize)> = ss
+        .profiles
+        .iter()
+        .enumerate()
+        .map(|(index, profile)| (index, profile, count(profile, true)))
+        .filter(|(_, _, shared)| *shared > 0 && shared.saturating_mul(2) >= stored.len())
+        .collect();
+    let closest = |among: &[(usize, &solidcraft_sketch::Profile, usize)]| {
+        let (index, _, shared) = *among.iter().min_by_key(|(_, profile, shared)| (std::cmp::Reverse(*shared), count(profile, false)))?;
+        let new = count(ss.profiles.get(index)?, false);
+        let tied = among.iter().filter(|(_, profile, other)| *other == shared && count(profile, false) == new).count();
+        (tied == 1).then_some((index, shared))
+    };
+    let on_saved_sides = sided.and_then(|sided| {
+        let mut right = enough.clone();
+        right.retain(|(_, profile, _)| !lies_across(sketch, profile, sided));
+        closest(&right)
+    });
+    let (index, best) = on_saved_sides.or_else(|| closest(&enough))?;
+    let profile = ss.profiles.get(index)?;
     let now: BTreeSet<&str> = profile.outer_curves.iter().map(String::as_str).collect();
     let gone: Vec<String> = curves.iter().filter(|id| !now.contains(id.as_str())).cloned().collect();
     let new: Vec<String> = solidcraft_sketch::distinct_curves(&profile.outer_curves).into_iter().filter(|id| !stored.contains(id.as_str())).collect();
@@ -886,6 +897,24 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], out: &StaysOut) -> Option
         curves.len()
     );
     Some((vec![index], note))
+}
+
+/// Whether `profile` lies on the other side of one of the curves of `sided` than the side saved
+/// there. Its pieces that lie on one curve alone tell; a curve it has on both sides, and a loop
+/// with a free curve, say nothing.
+fn lies_across(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::Profile, sided: &[SidedCurve]) -> bool {
+    pieces_on_curves(sketch, profile).is_some_and(|(_, pieces)| {
+        let now = joined_sides(pieces.into_iter().flatten());
+        sided.iter().any(|saved| {
+            matches!(
+                (saved.side, now.get(&saved.curve)),
+                (CurveSide::Left, Some(CurveSide::Right))
+                    | (CurveSide::Right, Some(CurveSide::Left))
+                    | (CurveSide::Inside, Some(CurveSide::Outside))
+                    | (CurveSide::Outside, Some(CurveSide::Inside))
+            )
+        })
+    })
 }
 
 /// The curves of a loop as runs: consecutive pieces of one curve counted once, read round the
@@ -1148,7 +1177,7 @@ fn selection_indices_in(
                             };
                             let fallback = match (&error, notes.as_deref_mut()) {
                                 (solidcraft_sketch::CurvePick::Missing, Some(notes)) => {
-                                    fallback_loop(ss, curves, &out).or_else(pieces).map(|found| (found, notes))
+                                    fallback_loop(ss, curves, saved, &out).or_else(pieces).map(|found| (found, notes))
                                 }
                                 (solidcraft_sketch::CurvePick::Ambiguous(_), Some(notes)) => pieces().map(|found| (found, notes)),
                                 _ => None,
@@ -1406,6 +1435,29 @@ const SIDE_TOL: f64 = 1e-9;
 /// each way) is [`CurveSide::Both`]. `None` when a curve is not a line, an arc or a circle, or
 /// a piece lies on no curve of the loop or on several.
 fn curve_sides(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::Profile) -> Option<std::collections::BTreeMap<String, CurveSide>> {
+    let (curves, pieces) = pieces_on_curves(sketch, profile)?;
+    let sides = joined_sides(pieces.into_iter().collect::<Option<Vec<_>>>()?);
+    (sides.len() == curves).then_some(sides)
+}
+
+/// The side of each curve in `pieces`, [`CurveSide::Both`] where they lie on both.
+fn joined_sides(pieces: impl IntoIterator<Item = (String, CurveSide)>) -> std::collections::BTreeMap<String, CurveSide> {
+    let mut sides = std::collections::BTreeMap::new();
+    for (id, side) in pieces {
+        let found = sides.entry(id).or_insert(side);
+        if *found != side {
+            *found = CurveSide::Both;
+        }
+    }
+    sides
+}
+
+/// How many curves `profile`'s outer loop has, and for each piece of the loop the one of them it
+/// lies on and the side of it the region is on (see [`curve_sides`]); a piece that lies on none of
+/// them, or on several (two sides drawn on one line), has none. `None` for a loop with a curve
+/// that is not a line, an arc or a circle.
+#[allow(clippy::type_complexity)]
+fn pieces_on_curves(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::Profile) -> Option<(usize, Vec<Option<(String, CurveSide)>>)> {
     use cad_values::Seg2;
     use solidcraft_kernel::planar;
     use solidcraft_sketch::CurveKind;
@@ -1437,7 +1489,7 @@ fn curve_sides(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::
             Some((id, carrier))
         })
         .collect::<Option<Vec<_>>>()?;
-    let mut sides = std::collections::BTreeMap::new();
+    let mut pieces = Vec::with_capacity(profile.region.outer.segs.len());
     for seg in &profile.region.outer.segs {
         let mut on = carriers.iter().filter_map(|(id, carrier)| {
             let side = match (seg, carrier) {
@@ -1459,16 +1511,10 @@ fn curve_sides(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::
             };
             Some((*id, side))
         });
-        let (id, side) = on.next()?;
-        if on.next().is_some() {
-            return None;
-        }
-        let found = sides.entry(id.clone()).or_insert(side);
-        if *found != side {
-            *found = CurveSide::Both;
-        }
+        let first = on.next();
+        pieces.push(first.filter(|_| on.next().is_none()).map(|(id, side)| (id.clone(), side)));
     }
-    (sides.len() == ids.len()).then_some(sides)
+    Some((ids.len(), pieces))
 }
 
 /// Twins picked by index (regions the curves around them can't tell apart) saved by the sides
