@@ -39,7 +39,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONFIGURE_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
         .params(
-        "params?: [parameter names]; features?: [feature names or ids]; joints?: [joint ids or names]; occurrences?: [placement ids]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names]; welds?: [weld ids] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
+        "params?: [parameter names]; features?: [feature names or ids]; joints?: [joint ids or names]; occurrences?: [placement ids]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names]; welds?: [weld ids] (columns to add; with no rows yet, a \"Default\" row takes the current values); only_in?: [row names or ids] (with features or folders: they are active in these rows and suppressed in every other one, also where the table has their column already)",
     ),
     CommandSpec::new("config.table", "Display Configuration Table", crate::checked!("config.table", show_table))
         .at("SOLID", "CONFIGURE")
@@ -295,6 +295,7 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
         add_column(s, c, cmd)?;
     }
     // Each by name or id: a name two features share is refused, so an id picks out either.
+    let mut switched = Vec::new();
     let features = match p.get("features") {
         Some(Value::Number(id)) => vec![Value::Number(id.clone())],
         Some(Value::Array(list)) if list.len() <= crate::params::MAX_STRING_LIST => {
@@ -309,6 +310,7 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
     };
     for n in features {
         let c = column_of(s, &json!({ "feature": n }), cmd)?;
+        switched.push(c.clone());
         add_column(s, c, cmd)?;
     }
     for key in ["materials", "appearances"] {
@@ -333,6 +335,9 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
                 .ok_or_else(|| bad(cmd, "configuration targets must be a bounded array"))?;
             for value in values {
                 let c = column_of(s, &json!({singular:value}), cmd)?;
+                if matches!(c, Column::SuppressFolder(_)) {
+                    switched.push(c.clone());
+                }
                 add_column(s, c, cmd)?;
             }
         }
@@ -343,7 +348,72 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().configs.active = Some("Default".into());
         s.config_baseline = Some((s.document_id.clone(), s.doc.clone()));
     }
+    if let Some(rows) = p.get("only_in").filter(|v| !v.is_null()) {
+        only_in(s, &switched, rows, cmd)?;
+        if !s.doc.configs.rules.is_empty() {
+            validate_rows(s, None, cmd)?;
+        }
+    }
     show(s, p)
+}
+
+/// Make the features and folders of `columns` active in the rows `rows` names and suppressed in
+/// every other row. The design follows its active row, as when that row is activated.
+fn only_in(s: &mut Session, columns: &[Column], rows: &Value, cmd: &str) -> Result<()> {
+    if columns.is_empty() {
+        return Err(bad(cmd, "`only_in` needs `features` or `folders`"));
+    }
+    let one = std::slice::from_ref(rows);
+    let mut active_in = BTreeSet::new();
+    for given in rows.as_array().map_or(one, Vec::as_slice) {
+        let key = RowKey::read(given).ok_or_else(|| bad(cmd, "`only_in` must list rows by name or id"))?;
+        let row = s.doc.configs.row(key).ok_or_else(|| bad(cmd, format!("no row `{key}`")))?;
+        active_in.insert(row.id);
+    }
+    if active_in.is_empty() {
+        return Err(bad(cmd, "`only_in` must name at least one row"));
+    }
+    let table = &mut s.doc_mut().configs;
+    let places: Vec<usize> = table.columns.iter().enumerate().filter(|(_, c)| columns.contains(c)).map(|(i, _)| i).collect();
+    for row in &mut table.rows {
+        let row = Arc::make_mut(row);
+        let cell = (!active_in.contains(&row.id)).to_string();
+        for &i in &places {
+            if let Some(slot) = row.cells.get_mut(i) {
+                slot.clone_from(&cell);
+            }
+        }
+    }
+    let Some(active) = s.doc.configs.active_row().map(|r| r.id) else { return Ok(()) };
+    let suppressed = !active_in.contains(&active);
+    let mut features = BTreeSet::new();
+    let mut joints = BTreeSet::new();
+    for column in columns {
+        match column {
+            Column::Suppress(id) => {
+                features.insert(*id);
+            }
+            Column::SuppressFolder(id) => {
+                let (inside, joined) = s.doc.timeline_group_contents(*id);
+                features.extend(inside);
+                joints.extend(joined);
+            }
+            _ => {}
+        }
+    }
+    let doc = s.doc_mut();
+    for id in features {
+        if let Some(f) = doc.feature_mut(id) {
+            f.suppressed = suppressed;
+        }
+    }
+    for joint in &mut doc.assembly.joints {
+        if joints.contains(&joint.id) {
+            joint.suppressed = suppressed;
+        }
+    }
+    s.refresh();
+    Ok(())
 }
 
 fn show(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -2431,6 +2501,42 @@ mod tests {
         run(&mut s, "config.activate", json!({"row": "with-tab"}));
         run(&mut s, "config.rebuild_all", json!({}));
         s
+    }
+
+    /// `only_in` sets a new feature's cells in every row at once, and the design follows its active
+    /// row: a 10 mm cube with a 2 x 2 x 2 mm peg beside it is 1008 mm3 where the peg is built and
+    /// 1000 mm3 elsewhere.
+    #[test]
+    fn only_in_makes_a_feature_active_in_the_named_rows_alone() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Cube", "body_name": "Cube"}));
+        run(&mut s, "parameters.add", json!({"name": "unused", "expression": "1 mm"}));
+        run(&mut s, "config.configure", json!({"params": ["unused"]}));
+        for name in ["Inner", "Outer"] {
+            run(&mut s, "config.row", json!({"name": name}));
+        }
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [20, 0, 0], "name": "Peg", "body_name": "Peg"}));
+        let total = |s: &mut Session| volume(s);
+        assert!((total(&mut s) - 1008.0).abs() < 1e-6, "{}", total(&mut s));
+        run(&mut s, "config.configure", json!({"features": ["Peg"], "only_in": ["Inner"]}));
+        // Default is active and not named, so the design has no peg now.
+        assert!((total(&mut s) - 1000.0).abs() < 1e-6, "{}", total(&mut s));
+        assert_eq!(run(&mut s, "config.table", json!({}))["matches"], true);
+        for (row, expected) in [("Inner", 1008.0), ("Outer", 1000.0), ("Default", 1000.0)] {
+            run(&mut s, "config.activate", json!({"row": row}));
+            assert!((total(&mut s) - expected).abs() < 1e-6, "{row}: {}", total(&mut s));
+        }
+        // The column is there already: the rows change, and there is still one column for the peg.
+        let before = s.doc.configs.columns.len();
+        run(&mut s, "config.configure", json!({"features": ["Peg"], "only_in": ["Outer", "Default"]}));
+        assert_eq!(s.doc.configs.columns.len(), before);
+        assert!((total(&mut s) - 1008.0).abs() < 1e-6, "{}", total(&mut s));
+        for bad in [json!({"features": ["Peg"], "only_in": ["Nowhere"]}), json!({"only_in": ["Inner"]}), json!({"features": ["Peg"], "only_in": []})]
+        {
+            let table = s.doc.configs.clone();
+            assert!(s.execute("config.configure", &bad).is_err(), "{bad}");
+            assert_eq!(s.doc.configs, table, "{bad}");
+        }
     }
 
     /// An edit that breaks other rows marks them as not built since (#37784): a fillet on the body

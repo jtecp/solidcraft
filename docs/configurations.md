@@ -12,6 +12,15 @@ appearance cells have a **Library** picker; their text fields also accept exact 
 {"command":"config.activate","params":{"row":"Aluminum blue"}}
 ```
 
+A column added to a table with rows takes the design's current value in every row, so a feature made
+for one variant is active in all of them. `only_in` names the rows, by name or id, in which the given
+`features` and `folders` are active; every other row suppresses them, and the design follows its active
+row. It also changes columns the table already has:
+
+```json
+{"command":"config.configure","params":{"features":["Rib sketch","Rib"],"only_in":["Aluminum blue"]}}
+```
+
 Use the body's actual Browser name in place of `Box1`. `config.table` returns the column keys,
 rows, active name, and `matches`: whether the current design still has the active row's values.
 Changing an assignment by hand makes `matches` false. Activating another row is undoable.

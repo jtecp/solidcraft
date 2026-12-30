@@ -156,6 +156,22 @@ pub struct ConfigConfigureParams {
     /// Welds whose suppression to configure, each by the id weld.create returned. At most 500.
     #[serde(default)]
     pub welds: Option<Vec<u64>>,
+    /// With `features` or `folders`: the rows they are active in, by name or id. Every other row
+    /// suppresses them, also where the table has their column already, and the design follows its
+    /// active row. The rows must exist.
+    #[serde(default, deserialize_with = "row_list", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<RowRef>")]
+    pub only_in: Option<Vec<RowRef>>,
+}
+
+/// `only_in`: a row, or a list of rows, by name or id. `null` is left out.
+fn row_list<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<RowRef>>, D::Error> {
+    let read = |v: &Value| RowRef::read(v).ok_or_else(|| D::Error::custom(whole("`only_in` must list rows by name or id")));
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Array(list) => list.iter().map(read).collect::<Result<_, _>>().map(Some),
+        one => read(&one).map(|row| Some(vec![row])),
+    }
 }
 
 /// Add a column to the configuration table, or delete one: give exactly one of `param`,
