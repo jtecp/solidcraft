@@ -360,7 +360,9 @@ fn a_chamfer_beside_a_cylinder_along_the_edge_is_a_plane_by_its_definition() {
     ] {
         for sizes in [[1.0, 1.0], [1.0, 2.0], [2.0, 0.5]] {
             let case = format!("{what}, {sizes:?}");
+            // (with the exact classes on, as SolidCraft runs the kernel)
             let mut k = definition_kernel();
+            k.fixes.fillet_exact_round_classes = true;
             let rod = create_cylinder(&mut k, p(0.0, 0.0, 0.0), r, h).unwrap();
             let mut b = if bulge < 0.0 {
                 let block = create_box(&mut k, p(x, -5.0, 0.0), 20.0, 20.0, h).unwrap();
