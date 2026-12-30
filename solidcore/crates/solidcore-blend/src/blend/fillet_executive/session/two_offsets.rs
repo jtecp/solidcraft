@@ -159,6 +159,23 @@ struct Prepared {
     curved: Option<(ChamferDefinition, [f64; 2])>,
     section_feet: Option<[[f64; 2]; 2]>,
     held: Option<ChamferDefinition>,
+    /// Whether the section across the edge is exactly a circle or a line on each face
+    /// ([`section_is_exact`]).
+    exact: bool,
+    /// Whether the first size is along the edge's second support.
+    on_second: bool,
+}
+
+/// What an edge says of the offsets its tangent chain takes ([`chain_takes_curved`]).
+#[derive(Clone, Copy, Debug)]
+enum ChainMember {
+    /// The offsets, in the sizes' frame, that hold the sizes on its faces' curves.
+    Curved([f64; 2]),
+    /// It keeps its straight section.
+    Straight,
+    /// No one pair of offsets holds the sizes on it: its section varies along it, as beside a
+    /// round that runs round a corner. It takes its neighbours'.
+    Varies,
 }
 
 /// How far each face of edges uses `u0`, `u1` bends towards the other face in the section square
@@ -577,23 +594,31 @@ fn exact_section(faces: [Symmetry; 2], at: Point3, span: f64, tol: f64) -> bool 
     turns || slides()
 }
 
-/// Whether a tangent chain whose edges' offsets on curves are `members` (in the sizes' frame,
-/// `None` for an edge that keeps its straight section) takes them: one decision for the whole
-/// chain, the same from each of its edges. Every edge has them and they agree: each offset's
-/// spread over the chain is at most `tol`.
-fn chain_takes_curved(members: impl IntoIterator<Item = Option<[f64; 2]>>, tol: f64) -> bool {
+/// The offsets on curves, in the sizes' frame, that a tangent chain of `members` takes; `None`
+/// where it keeps its straight sections. One decision for the whole chain, the same from each of
+/// its edges: the edges that have offsets on curves agree (each offset's spread over them is at
+/// most `tol`), and every other edge's section varies, so it holds the sizes nowhere better than
+/// with its neighbours' offsets. The offsets are the middle of the spread.
+fn chain_takes_curved(
+    members: impl IntoIterator<Item = ChainMember>,
+    tol: f64,
+) -> Option<[f64; 2]> {
     let mut low = [f64::INFINITY; 2];
     let mut high = [f64::NEG_INFINITY; 2];
     for member in members {
-        let Some(r) = member else {
-            return false;
+        let r = match member {
+            ChainMember::Curved(r) => r,
+            ChainMember::Straight => return None,
+            ChainMember::Varies => continue,
         };
         for ((lo, hi), x) in low.iter_mut().zip(high.iter_mut()).zip(r) {
             *lo = lo.min(x);
             *hi = hi.max(x);
         }
     }
-    low.iter().zip(high).all(|(lo, hi)| hi - lo <= tol)
+    let [(l0, h0), (l1, h1)] = [(low[0], high[0]), (low[1], high[1])];
+    (h0 - l0 <= tol && h1 - l1 <= tol && l0.is_finite() && l1.is_finite())
+        .then(|| [0.5 * (l0 + h0), 0.5 * (l1 + h1)])
 }
 
 /// Whether edge use `u` bounds a face on a plane.
@@ -2721,6 +2746,7 @@ impl FilletSession<'_> {
                 asked
             };
             let mut section_feet = None;
+            let mut section_exact = false;
             let curved = {
                 let own = wedges.get(index).copied().unwrap_or(f64::NAN);
                 let target: &mut crate::Brep = &mut *self.objects.target;
@@ -2733,7 +2759,8 @@ impl FilletSession<'_> {
                 // varies along the edge, an edge measured at its chain's wedge) the sizes are
                 // read on the straight section at the measured wedge, as before.
                 let own_wedge = (own - wedge).abs() <= 1e-5;
-                let exact = own_wedge && section_is_exact(k, target, id, u0, u1)?;
+                section_exact = section_is_exact(k, target, id, u0, u1)?;
+                let exact = own_wedge && section_exact;
                 // Beside a cone, along a flat that is not square to its axis, the section is no
                 // circle and changes along the edge (#38176). Two distances kept as one pair of
                 // offsets are measured on the cone's own section at the edge's middle, where
@@ -2848,6 +2875,8 @@ impl FilletSession<'_> {
                     }
                     _ => Some(chamfer.at_every_station()?),
                 },
+                exact: section_exact,
+                on_second,
             }));
             knife_sizes.push(None);
         }
@@ -2859,16 +2888,22 @@ impl FilletSession<'_> {
         // next), and offsets in that order would never agree there. An edge on a chain whose
         // other edges keep straight sections, or other offsets, would meet them at a smooth join
         // with offsets they do not have, and the chamfer would find no room there: then the
-        // whole chain keeps its straight sections. They agree within half the body's tolerance,
+        // whole chain keeps its straight sections. An edge whose section varies along it, on one
+        // offset because a round's face is beside it, holds the sizes nowhere in particular: it
+        // takes its neighbours' offsets on curves, or a round run round one corner of a rim would
+        // make the chamfer of the whole rim another size. They agree within half the body's tolerance,
         // as `planar_anchor_within_tolerance` takes planar offsets to.
         let chain_tol = 0.5 * self.objects.target.tolerance();
-        let curved_offsets = |i: usize| -> Option<[f64; 2]> {
-            built
-                .get(i)
-                .copied()
-                .flatten()
-                .and_then(|p| p.curved)
-                .map(|(_, r)| r)
+        let neighbours = !conic && !super::open_chains_one_offset();
+        let member = |i: usize| -> ChainMember {
+            match built.get(i).copied().flatten() {
+                Some(Prepared {
+                    curved: Some((_, r)),
+                    ..
+                }) => ChainMember::Curved(r),
+                Some(p) if neighbours && !p.exact && p.held.is_none() => ChainMember::Varies,
+                _ => ChainMember::Straight,
+            }
         };
         let mut chamfers = Vec::new();
         let mut on_curves = Vec::new();
@@ -2885,6 +2920,8 @@ impl FilletSession<'_> {
                 curved,
                 section_feet,
                 held,
+                on_second,
+                ..
             }) = entry
             else {
                 let [r1, r2] = knife_sizes
@@ -2902,11 +2939,19 @@ impl FilletSession<'_> {
             let whole_chain = chain_takes_curved(
                 (0..edges.len())
                     .filter(|&other| chains.get(other) == chains.get(index))
-                    .map(curved_offsets),
+                    .map(member),
                 chain_tol,
             );
-            let (chamfer, on_curve) = match curved {
-                Some((c, _)) if whole_chain && held.is_none() => (c, true),
+            let (chamfer, on_curve) = match (curved, whole_chain) {
+                (Some((c, _)), Some(_)) if held.is_none() => (c, true),
+                (None, Some([a, b])) if held.is_none() => {
+                    let r = if on_second { [b, a] } else { [a, b] };
+                    let c = ChamferDefinition::of_offsets(r, straight.wedge)
+                        .map_err(|_| size_invalid(id))?;
+                    // where it fails on these, it is tried on the straight section's, as before
+                    super::note_open_chain_stationwise();
+                    (c, true)
+                }
                 _ => (straight, false),
             };
             on_curves.push(on_curve);
@@ -3309,21 +3354,33 @@ mod tests {
     /// and 1 + 2 * 2^-16 spread 2^-15 = 3.1e-5, past a 2e-5 tolerance, so no edge takes them,
     /// though the middle one is within the tolerance of each of the others (and was taken from
     /// there before); the first two spread 2^-16 = 1.5e-5, so both take them, whichever comes
-    /// first. An edge with none keeps the whole chain straight.
+    /// first. An edge that keeps its straight section keeps the whole chain straight.
     #[test]
     fn a_chain_s_offsets_on_curves_are_one_decision_for_all_its_edges() {
+        use super::ChainMember::{Straight, Varies};
         // 2^-16, exactly
         let step = 1.0 / 65536.0;
-        let r = |x: f64| Some([x, x + 1.0]);
+        let r = |x: f64| super::ChainMember::Curved([x, x + 1.0]);
         let three = [r(1.0), r(1.0 + step), r(1.0 + 2.0 * step)];
         for turn in 0..3 {
             let mut order = three;
             order.rotate_left(turn);
-            assert!(!chain_takes_curved(order, 2e-5), "{order:?}");
+            assert!(chain_takes_curved(order, 2e-5).is_none(), "{order:?}");
         }
-        assert!(chain_takes_curved([r(1.0), r(1.0 + step)], 2e-5));
-        assert!(chain_takes_curved([r(1.0 + step), r(1.0)], 2e-5));
-        assert!(!chain_takes_curved([r(1.0), None], 2e-5));
+        let middle = Some([1.0 + 0.5 * step, 2.0 + 0.5 * step]);
+        assert_eq!(chain_takes_curved([r(1.0), r(1.0 + step)], 2e-5), middle);
+        assert_eq!(chain_takes_curved([r(1.0 + step), r(1.0)], 2e-5), middle);
+        assert!(chain_takes_curved([r(1.0), Straight], 2e-5).is_none());
+        // an edge whose section varies takes its neighbours', and has none of its own to give
+        for order in [[r(1.0), Varies, r(1.0)], [Varies, r(1.0), Varies]] {
+            assert_eq!(
+                chain_takes_curved(order, 2e-5),
+                Some([1.0, 2.0]),
+                "{order:?}"
+            );
+        }
+        assert!(chain_takes_curved([r(1.0), Varies, Straight], 2e-5).is_none());
+        assert!(chain_takes_curved([Varies, Varies], 2e-5).is_none());
     }
 
     /// The section is exact where both faces turn about one axis or slide along one line, from

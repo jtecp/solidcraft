@@ -435,3 +435,107 @@ fn a_chamfer_beside_a_cylinder_along_the_edge_is_a_plane_by_its_definition() {
         }
     }
 }
+
+/// A corner between two cylinder walls under a flat, its wall edge rounded, chamfered round the
+/// flat's rim: beside the round the section varies along the rim, and the edges beside the
+/// cylinders still take the sizes asked, as they do with the wall edge left sharp.
+///
+/// The body is `x^2 + z^2 <= 100`, `y^2 + z^2 <= 100`, `x, y >= 0`, `0 <= z <= 6`: its rim runs
+/// along `x = 8` and `y = 8`. A chamfer `d` along the flat and `dw` down the wall goes through
+/// `x = 8 - d` on the flat and the circle's point `2 asin(dw / 20)` round from the rim.
+#[test]
+fn a_chamfer_round_a_rounded_corner_keeps_its_sizes_beside_the_cylinders() {
+    use solidcore::boolean::api_brep::boolean_intersection;
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::math::det::{asin, atan2, cos, sin};
+    use solidcore::primitive::api_primitives::create_cylinder_on;
+    use solidcore::surface::surface::SurfaceKind;
+    let p = Point3::new;
+    let (ex, ey, ez) = (
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    for rounded in [false, true] {
+        for [d, dw] in [[1.0, 1.0], [2.0, 1.0], [1.0, 1.5]] {
+            let case = format!("rounded {rounded}, {d} by {dw}");
+            let mut k = definition_kernel();
+            k.fixes = solidcore::kernel::UpstreamFixes::all();
+            let mut b = create_box(&mut k, p(0.0, 0.0, 0.0), 12.0, 12.0, 6.0).unwrap();
+            for (from, u, v) in [(p(0.0, -20.0, 0.0), ez, ex), (p(-20.0, 0.0, 0.0), ey, ez)] {
+                let frame = Axis2Placement::new(from, u, v);
+                let rod = create_cylinder_on(&mut k, &frame, 10.0, 40.0).unwrap();
+                b = boolean_intersection(&mut k, b, rod).unwrap();
+            }
+            b.refresh_cached_topology();
+            let find = |b: &Brep, k: &Kernel, on: &dyn Fn(Point3) -> bool| -> Vec<EdgeId> {
+                b.edges()
+                    .ids()
+                    .filter(|&e| {
+                        let c = edge::evaluation_curve(b, e).unwrap().unwrap();
+                        let t = b.edge(e).unwrap().interval;
+                        [0.1, 0.5, 0.9]
+                            .iter()
+                            .all(|&s| on(c.evaluate_point(k, t.evaluate(s)).unwrap()))
+                    })
+                    .collect()
+            };
+            if rounded {
+                let corner = find(&b, &k, &|q| (q.x - q.y).abs() < 1e-6 && q.x > 7.0);
+                assert_eq!(corner.len(), 1, "{case}: the walls' edge");
+                let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+                s.prepare_constant_radius_edges(&mut k, &corner, 3.0, 1, 1, 1.0)
+                    .unwrap();
+                s.create_corners(&k, None).unwrap();
+                s.do_filleting(&mut k, None).unwrap();
+                drop(s);
+                b.refresh_cached_topology();
+            }
+            let rim = find(&b, &k, &|q| {
+                (q.z - 6.0).abs() < 1e-6 && q.x > 0.01 && q.y > 0.01
+            });
+            assert_eq!(rim.len(), if rounded { 3 } else { 2 }, "{case}: the rim");
+            let first = edge::blend_edgeuse(&k, &mut b, rim[0]).unwrap().unwrap();
+            let radial = eu1::radial(&b, first).unwrap().unwrap();
+            let top = [first, radial]
+                .into_iter()
+                .map(|u| eu1::face(&b, u).unwrap().unwrap())
+                .find(|&f| {
+                    let s = b.face(f).unwrap().surface.as_ref().unwrap();
+                    matches!(s.kind(), SurfaceKind::Plane(_))
+                })
+                .unwrap();
+            {
+                let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+                let sizes = vec![ChamferSize::Distances([d, dw]); rim.len()];
+                s.prepare_chamfers_along(&k, &rim, &sizes, &vec![top; rim.len()])
+                    .unwrap();
+                s.create_corners(&k, None).unwrap();
+                s.do_filleting(&mut k, None).unwrap();
+            }
+            b.refresh_cached_topology();
+
+            let at = atan2(6.0, 8.0) - 2.0 * asin(dw / 20.0);
+            let (flat, wall) = ([8.0 - d, 6.0], [10.0 * cos(at), 10.0 * sin(at)]);
+            let n = [flat[1] - wall[1], wall[0] - flat[0]];
+            let len = (n[0] * n[0] + n[1] * n[1]).sqrt();
+            let off = |u: f64, z: f64| ((u - flat[0]) * n[0] + (z - flat[1]) * n[1]).abs() / len;
+            let mut beside = [0, 0];
+            for s in definitions(&b) {
+                if !matches!(s.kind(), SurfaceKind::Plane(_)) {
+                    continue;
+                }
+                let uv = s.natural_uv_domain_with_nurb(&k).unwrap();
+                let q = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]
+                    .map(|(i, j)| s.evaluate_point(&k, uv.evaluate(i, j)).unwrap());
+                let worst = [
+                    q.iter().map(|q| off(q.x, q.z)).fold(0.0, f64::max),
+                    q.iter().map(|q| off(q.y, q.z)).fold(0.0, f64::max),
+                ];
+                assert!(worst[0].min(worst[1]) <= 1e-9, "{case}: {worst:?} off");
+                beside[usize::from(worst[1] < worst[0])] += 1;
+            }
+            assert_eq!(beside, [1, 1], "{case}: one plane beside each wall");
+        }
+    }
+}

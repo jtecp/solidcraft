@@ -230,7 +230,8 @@ fn note_narrow_rim_chamfer(width: f64, asked: f64) {
 }
 
 /// How many open chains, single edges or creased closed rims without a planar edge this thread
-/// has chamfered station by station (T-7073, #38005), a count that only grows. A caller whose
+/// has chamfered station by station (T-7073, #38005), and how many edges whose section varies took
+/// their neighbours' offsets on curves, a count that only grows. A caller whose
 /// blend failed with the count moved knows the station solve was in it, and may try the blend
 /// again with one offset for those chains ([`with_open_chains_one_offset`]).
 #[must_use]
