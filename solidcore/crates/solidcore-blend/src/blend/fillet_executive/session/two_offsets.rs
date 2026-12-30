@@ -857,6 +857,53 @@ fn note_narrow_rim(
     Ok(())
 }
 
+/// Whether the offsets of a chain's edges between planes, which hold `size` at their wedge
+/// `anchor`, leave a setback less than [`NARROW_RIM`] of the one asked, or as much past it, on
+/// one of the chain's other edges: a round run up a corner of leaning walls has its own wedge
+/// from its ends to its middle. Then every station of those edges holds the size with offsets of
+/// its own. False where a station has none, both positive (a tangent end, or unequal setbacks
+/// that fold, #31223): the chain keeps its one offset there. Two distances only.
+///
+/// # Errors
+///
+/// Those of the topology reads and the narrowest wedge's search; a cancellation.
+fn one_offset_strays(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    others: &[usize],
+    wedges: &[f64],
+    size: ChamferSize,
+    anchor: f64,
+) -> Result<bool> {
+    let ChamferSize::Distances(asked) = size else {
+        return Ok(false);
+    };
+    let Ok(offsets) = ChamferDefinition::new(size, anchor).and_then(|c| c.offsets()) else {
+        return Ok(false);
+    };
+    let mut strays = false;
+    for &other in others {
+        let id = edges
+            .get(other)
+            .copied()
+            .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+        for w in wedge_samples(k, b, id, size, wedges.get(other).copied())? {
+            match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
+                Ok([r1, r2]) if r1 > 0.0 && r2 > 0.0 && !faces_tangent(w) => {}
+                _ => return Ok(false),
+            }
+            // where the offsets leave no setback at all they are the furthest from the size
+            let left = ChamferDefinition::of_offsets(offsets, w).map_or([0.0; 2], |c| c.setbacks());
+            strays |= left
+                .into_iter()
+                .zip(asked)
+                .any(|(d, a)| d < NARROW_RIM * a || a < NARROW_RIM * d);
+        }
+    }
+    Ok(strays)
+}
+
 /// The wedge a chamfer of setbacks `setbacks` is measured at, on a chain measured at `narrowest`
 /// whose faces open to `widest`: `narrowest`, or the least wedge past it at which no station
 /// folds. Measured at `a`, the setback along a face at wedge `w` is `(d_1 - d_2 cos a + (d_2 -
@@ -2440,6 +2487,28 @@ impl FilletSession<'_> {
                     super::note_open_chain_stationwise();
                 }
                 if !(creased && super::open_chains_one_offset()) {
+                    varying_chain = true;
+                    wedge = wedges
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                }
+            }
+            // A chain whose edges between planes agree keeps their one offset, unless that
+            // leaves another size on the edges between them (a rounded corner of leaning
+            // walls): those are held at every station, as between planes that differ. They meet
+            // the planar edges at their wedge, so with their offsets. Counted as the chains
+            // below are: a blend that fails with it held is tried once more on the one offset.
+            if !conic
+                && equal_chamfer
+                && !varying_chain
+                && !planes(&index)
+                && on_chain.iter().any(planes)
+                && !super::open_chains_one_offset()
+            {
+                let others: Vec<usize> = on_chain.iter().copied().filter(|i| !planes(i)).collect();
+                if one_offset_strays(k, target, edges, &others, &wedges, size, wedge)? {
+                    super::note_open_chain_stationwise();
                     varying_chain = true;
                     wedge = wedges
                         .get(index)

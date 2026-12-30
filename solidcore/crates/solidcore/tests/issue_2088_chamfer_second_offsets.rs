@@ -539,3 +539,110 @@ fn a_chamfer_round_a_rounded_corner_keeps_its_sizes_beside_the_cylinders() {
         }
     }
 }
+
+/// A pocket with leaning walls, one corner of it rounded, chamfered round its rim: across the
+/// middle of the round the walls lean further than beside it, and the chamfer holds its sizes
+/// there too, not the offsets that hold them beside the planes.
+///
+/// The pocket is a pyramid on the square `|x|, |y| <= 10` of `z = 0` that narrows by 3 for each 4
+/// it goes down into a block, so its corner runs `3 sqrt 2` in along the diagonal for each 4 down.
+/// The body is alike either side of `x = y`, so the section across the rim's middle there is in
+/// that plane, and the chamfer's feet are the setbacks away from the rim: along the flat, and
+/// along the corner's own direction, as the round is a cylinder along it.
+#[test]
+fn a_chamfer_round_a_rounded_corner_of_leaning_walls_holds_its_sizes_at_its_middle() {
+    use solidcore::primitive::api_primitives::create_pyramid;
+    let p = Point3::new;
+    for [d, dw] in [[6.0, 2.0], [2.0, 2.0], [2.0, 6.0]] {
+        let case = format!("{d} by {dw}");
+        let mut k = definition_kernel();
+        k.fixes = solidcore::kernel::UpstreamFixes::all();
+        let block = create_box(&mut k, p(-20.0, -20.0, 0.0), 40.0, 40.0, 6.0).unwrap();
+        let pocket = create_pyramid(&mut k, p(0.0, 0.0, 0.0), 20.0, 40.0 / 3.0).unwrap();
+        let mut b = boolean_difference(&mut k, block, pocket).unwrap();
+        b.refresh_cached_topology();
+        let points = |b: &Brep, k: &Kernel, e: EdgeId| -> [Point3; 3] {
+            let c = edge::evaluation_curve(b, e).unwrap().unwrap();
+            let t = b.edge(e).unwrap().interval;
+            [0.1, 0.5, 0.9].map(|s| c.evaluate_point(k, t.evaluate(s)).unwrap())
+        };
+        let corner: Vec<EdgeId> = b
+            .edges()
+            .ids()
+            .filter(|&e| {
+                points(&b, &k, e)
+                    .iter()
+                    .all(|q| (q.x - q.y).abs() < 1e-6 && q.x > 0.0 && q.x < 10.0)
+            })
+            .collect();
+        assert_eq!(corner.len(), 1, "{case}: the walls' edge");
+        let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+        s.prepare_constant_radius_edges(&mut k, &corner, 3.0, 1, 1, 1.0)
+            .unwrap();
+        s.create_corners(&k, None).unwrap();
+        s.do_filleting(&mut k, None).unwrap();
+        drop(s);
+        b.refresh_cached_topology();
+
+        // the round's rim and the two straight ones it joins
+        let rim: Vec<EdgeId> =
+            b.edges()
+                .ids()
+                .filter(|&e| {
+                    points(&b, &k, e).iter().all(|q| {
+                        q.z.abs() < 1e-6 && q.x.max(q.y) > 5.0 && q.x.max(q.y) < 10.0 + 1e-6
+                    }) && points(&b, &k, e)[1].x > -5.0
+                        && points(&b, &k, e)[1].y > -5.0
+                })
+                .collect();
+        assert_eq!(rim.len(), 3, "{case}: the rim");
+        let round = rim
+            .iter()
+            .map(|&e| points(&b, &k, e)[1])
+            .find(|q| (q.x - q.y).abs() < 1e-6)
+            .unwrap();
+        let first = edge::blend_edgeuse(&k, &mut b, rim[0]).unwrap().unwrap();
+        let radial = eu1::radial(&b, first).unwrap().unwrap();
+        let flat = [first, radial]
+            .into_iter()
+            .map(|u| eu1::face(&b, u).unwrap().unwrap())
+            .find(|&f| {
+                edge::faces(&b, rim[1], None).unwrap().contains(&f)
+                    && edge::faces(&b, rim[2], None).unwrap().contains(&f)
+            })
+            .unwrap();
+        {
+            let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+            let sizes = vec![ChamferSize::Distances([d, dw]); rim.len()];
+            s.prepare_chamfers_along(&k, &rim, &sizes, &vec![flat; rim.len()])
+                .unwrap();
+            s.create_corners(&k, None).unwrap();
+            s.do_filleting(&mut k, None).unwrap();
+        }
+        b.refresh_cached_topology();
+
+        let along = 0.5_f64.sqrt();
+        let down = (18.0_f64 + 16.0).sqrt();
+        let feet = [
+            p(round.x + d * along, round.y + d * along, 0.0),
+            p(
+                round.x - 3.0 * dw / down,
+                round.y - 3.0 * dw / down,
+                4.0 * dw / down,
+            ),
+        ];
+        for foot in feet {
+            let off = b
+                .edges()
+                .ids()
+                .map(|e| {
+                    solidcore::query::api_queries::edge_closest_point(&k, &b, e, foot)
+                        .unwrap()
+                        .closest
+                        .distance
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(off < 1e-4, "{case}: {off} from {foot:?}");
+        }
+    }
+}
