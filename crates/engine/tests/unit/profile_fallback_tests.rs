@@ -118,19 +118,23 @@ fn an_extrude_survives_a_notch_trimmed_into_its_outline() {
 /// A 10 x 10 bay on the bottom side of a 40 x 20 plate, picked and extruded 10 mm. Its bottom is
 /// trimmed away and a line 3 mm further up closes it again: it keeps three of its four sides,
 /// while the plate round it has all four, from their other side. The extrude takes what is left of
-/// the bay, 10 x 7 x 10, not the plate.
+/// the bay, 10 x 7 x 10, not the plate, whose far side may be a line or a spline.
 #[test]
 fn an_extrude_never_takes_the_neighbour_across_its_sides() {
-    let mut s = crate::session();
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
-    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 10], [20, 10], [20, 0]]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "profiles": [{"point": [15, 5]}], "name": "E1"}));
-    assert_eq!(result(&s, "E1"), (None, None));
-    assert!((volume(&s) - 1000.0).abs() < 1e-6, "{}", volume(&s));
-    edit(&mut s, &[("sketch.trim", json!({"curve": "l1", "at": [15, 0]})), ("sketch.line", json!({"points": [[10, 3], [20, 3]]}))]);
-    assert_survives(&s, "E1", 700.0, "using the profile that shares 3 of its 4 curves");
+    for far in [("sketch.line", [[40, 20], [20, 26], [0, 20]]), ("sketch.spline.control_point", [[40, 20], [20, 26], [0, 20]])] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 20]]}));
+        run(&mut s, far.0, json!({"points": far.1}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 10], [20, 10], [20, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": "10 mm", "profiles": [{"point": [15, 5]}], "name": "E1"}));
+        assert_eq!(result(&s, "E1"), (None, None));
+        assert!((volume(&s) - 1000.0).abs() < 1e-6, "{}", volume(&s));
+        edit(&mut s, &[("sketch.trim", json!({"curve": "l1", "at": [15, 0]})), ("sketch.line", json!({"points": [[10, 3], [20, 3]]}))]);
+        assert_survives(&s, "E1", 700.0, "using the profile that shares 3 of its 4 curves");
+    }
 }
 
 /// Dimension edits still match exactly, with no warning; an outline replaced altogether matches

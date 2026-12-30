@@ -908,8 +908,8 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], sided: Option<&[SidedCurv
 }
 
 /// Whether `profile` lies on the other side of one of the curves of `sided` than the side saved
-/// there. Its pieces that lie on one curve alone tell; a curve it has on both sides, and a loop
-/// with a free curve, say nothing.
+/// there. Its pieces that lie on one curve alone tell; a curve it has on both sides, and a
+/// free curve, say nothing.
 fn lies_across(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::Profile, sided: &[SidedCurve]) -> bool {
     pieces_on_curves(sketch, profile).is_some_and(|(_, pieces)| {
         let now = joined_sides(pieces.into_iter().flatten());
@@ -1465,8 +1465,8 @@ fn joined_sides(pieces: impl IntoIterator<Item = (String, CurveSide)>) -> std::c
 
 /// How many curves `profile`'s outer loop has, and for each piece of the loop the one of them it
 /// lies on and the side of it the region is on (see [`curve_sides`]); a piece that lies on none of
-/// them, or on several (two sides drawn on one line), has none. `None` for a loop with a curve
-/// that is not a line, an arc or a circle.
+/// them, on several (two sides drawn on one line) or on a curve that is not a line, an arc or a
+/// circle, has none. `None` for a loop too large to read.
 #[allow(clippy::type_complexity)]
 fn pieces_on_curves(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::Profile) -> Option<(usize, Vec<Option<(String, CurveSide)>>)> {
     use cad_values::Seg2;
@@ -1483,10 +1483,8 @@ fn pieces_on_curves(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_ske
     let at = |i: usize| sketch.points.get(i).map(|p| <[f64; 2]>::from(p.pos));
     let carriers = ids
         .iter()
+        .filter(|id| is_analytic(sketch, id))
         .map(|id| {
-            if !is_analytic(sketch, id) {
-                return None;
-            }
             let curve = sketch.curves.iter().find(|curve| &curve.id == id)?;
             let carrier = match curve.kind {
                 CurveKind::Line { a, b } => Carrier::Line(at(a)?, at(b)?),
