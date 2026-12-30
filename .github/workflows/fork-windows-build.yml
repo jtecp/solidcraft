@@ -5,6 +5,7 @@ name: Fork Windows build
 on:
   push:
     branches: ["claude/project-thread-6n5lgs"]
+    paths-ignore: [".github/workflows/fork-*.yml"]
   workflow_dispatch:
 
 permissions:
