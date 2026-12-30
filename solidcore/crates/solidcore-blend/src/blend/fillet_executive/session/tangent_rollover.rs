@@ -3994,7 +3994,7 @@ struct RailEndCheck<'a> {
 /// # Errors
 /// Those of the drop, evaluation and classification.
 #[allow(clippy::too_many_arguments)]
-fn point_on_face(
+pub(super) fn point_on_face(
     k: &Kernel,
     target: &mut Brep,
     face: FaceId,

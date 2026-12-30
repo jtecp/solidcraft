@@ -894,8 +894,13 @@ impl SessionObjects<'_> {
             let Some(solver) = self.solvers.get_mut(i).and_then(Option::as_mut) else {
                 return Ok(false);
             };
-            let Some(sections) =
-                band_cuts::band_sections(k, self.target, solver, &mut self.band_cut_cache)?
+            let Some(sections) = band_cuts::band_sections(
+                k,
+                self.target,
+                solver,
+                &mut [],
+                &mut self.band_cut_cache,
+            )?
             else {
                 return Ok(false);
             };
@@ -6209,8 +6214,13 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         {
             return Ok(None);
         }
+        let Some((current, mut next)) =
+            band_cuts::with_next_rounds(k, self.target, &mut self.solvers, id.0 as usize, edge)?
+        else {
+            return Err(invalid("solver is not live in this session"));
+        };
         let Some(mut sections) =
-            band_cuts::band_sections(k, self.target, current, &mut self.band_cut_cache)?
+            band_cuts::band_sections(k, self.target, current, &mut next, &mut self.band_cut_cache)?
         else {
             return Ok(None);
         };
@@ -6238,15 +6248,16 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                 }
             }
         }
-        let current = self
-            .solvers
-            .get_mut(id.0 as usize)
-            .and_then(Option::as_mut)
-            .ok_or_else(|| invalid("solver is not live in this session"))?;
+        let Some((current, mut next)) =
+            band_cuts::with_next_rounds(k, self.target, &mut self.solvers, id.0 as usize, edge)?
+        else {
+            return Err(invalid("solver is not live in this session"));
+        };
         let Some(cut) = band_cuts::band_cut_of(
             k,
             self.target,
             current,
+            &mut next,
             &mut self.band_cut_cache,
             &mut sections,
             beyond,
@@ -6297,10 +6308,16 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         }
         // judged against the part alone first: the fills below are built only for a blend
         // that would break through without them
+        let Some((current, mut next)) =
+            band_cuts::with_next_rounds(k, self.target, &mut self.solvers, id.0 as usize, edge)?
+        else {
+            return Err(invalid("solver is not live in this session"));
+        };
         let Some(alone) = band_cuts::band_breaks_through_the_part_cached(
             k,
             self.target,
             current,
+            &mut next,
             Vec::new(),
             &mut self.band_cut_cache,
         )?
@@ -6394,11 +6411,11 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                 }
             }
         }
-        let current = self
-            .solvers
-            .get_mut(id.0 as usize)
-            .and_then(Option::as_mut)
-            .ok_or_else(|| invalid("solver is not live in this session"))?;
+        let Some((current, mut next)) =
+            band_cuts::with_next_rounds(k, self.target, &mut self.solvers, id.0 as usize, edge)?
+        else {
+            return Err(invalid("solver is not live in this session"));
+        };
         let cut = if fills.is_empty() {
             alone
         } else {
@@ -6406,6 +6423,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                 k,
                 self.target,
                 current,
+                &mut next,
                 fills,
                 &mut self.band_cut_cache,
             )? {

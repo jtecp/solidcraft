@@ -17,7 +17,9 @@
 //!
 //! Not the fork's: [`band_breaks_through_the_part`] (WR-707, #2299), the same sections
 //! judged for breaking through the part into a hollow behind a wall, less the hollows a
-//! concave round of the same blend fills ([`ConcaveFill`]). And one ray answers for the
+//! concave round of the same blend fills ([`ConcaveFill`]). A section that cuts or breaks
+//! through is judged again where its ball rests on the faces of the round the edge runs on
+//! into, not on the blend's own ([`NextRound`]). And one ray answers for the
 //! sections of a band that no face of the part comes between (#36542, [`material_run`]).
 //!
 //! Deviations: the fork's out-params are returned (`None` for no cut). The solutions of
@@ -32,6 +34,7 @@ use crate::blend::fillet_executive::session::ball_regular::{
     ball_law, ball_section_at, ball_section_from, rolls_a_ball, section_symmetry, set_ball_radius,
     SectionSymmetry, SymmetryDomains,
 };
+use crate::blend::fillet_executive::session::tangent_rollover::point_on_face;
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::{FilletSurfaceGeneratorType, SeamDomain};
 use crate::curve::curve::{Curve, CurveKind};
@@ -635,6 +638,168 @@ fn keeps_material_behind(
     Ok(false)
 }
 
+/// Not the fork's: a round of the same blend that the blended edge runs on into smoothly at one
+/// of its ends (a mitre between two rim rounds running on along the edge of the two walls below
+/// them), of the same ball. Near that end the ball square to the edge may already rest on that
+/// round's two faces. The solver's own section there touches the solver's own two surfaces run
+/// on past the lines where the faces end: a ball the blend does not have, which may lie deep in
+/// the part or behind its walls ([`NextRound::section`]).
+pub(crate) struct NextRound<'a> {
+    solver: &'a mut SolverObject,
+    faces: Vec<FaceId>,
+}
+
+/// The round `id` of `solvers`, on `edge`, and the rounds it runs on into at the edge's ends
+/// ([`NextRound`]): those on an edge that goes on smoothly from it, with a constant ball of the
+/// same radius and the same kind of section. `None` where `id` is no solver of these.
+///
+/// # Errors
+/// Those of the topology walks, the tangents and the radius laws.
+pub(crate) fn with_next_rounds<'a>(
+    k: &Kernel,
+    target: &mut Brep,
+    solvers: &'a mut [Option<SolverObject>],
+    id: usize,
+    edge: crate::topology::EdgeId,
+) -> Result<Option<(&'a mut SolverObject, Vec<NextRound<'a>>)>> {
+    let is_chord = |solver: &SolverObject| {
+        solver.base().fsg.as_ref().is_some_and(|fsg| {
+            fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Linear
+        })
+    };
+    let ends = [
+        edge::start_vertex(target, edge)?,
+        edge::end_vertex(target, edge)?,
+    ];
+    let mut current: Option<&'a mut SolverObject> = None;
+    let mut others = Vec::new();
+    for (i, slot) in solvers.iter_mut().enumerate() {
+        let Some(solver) = slot.as_mut() else {
+            continue;
+        };
+        if i == id {
+            current = Some(solver);
+            continue;
+        }
+        // one allocated but never loaded is never built
+        if solver.base().fillet_executive().is_none() {
+            continue;
+        }
+        let Some(edgeuse) = solver.base().edgeuse(0)? else {
+            continue;
+        };
+        let Some(on) = eu::edge(target, edgeuse)? else {
+            continue;
+        };
+        if on == edge {
+            continue;
+        }
+        let on_ends = [
+            edge::start_vertex(target, on)?,
+            edge::end_vertex(target, on)?,
+        ];
+        for at in ends.iter().flatten() {
+            if on_ends.contains(&Some(*at)) && runs_on_smoothly(k, target, edge, on, *at)? {
+                others.push((solver, on));
+                break;
+            }
+        }
+    }
+    let Some(current) = current else {
+        return Ok(None);
+    };
+    let mut next = Vec::new();
+    if !others.is_empty() && rolls_a_ball(current) == (true, false) {
+        let probe = TsectPnt::new();
+        let own = ball_law(k, current, &probe)?.r[0];
+        for (solver, on) in others {
+            if rolls_a_ball(solver) != (true, false)
+                || is_chord(solver) != is_chord(current)
+                || solver.base().surface(0)?.is_none()
+                || solver.base().surface(1)?.is_none()
+                || ball_law(k, solver, &probe)?.r[0].to_bits() != own.to_bits()
+            {
+                continue;
+            }
+            next.push(NextRound {
+                solver,
+                faces: edge::faces(target, on, None)?,
+            });
+        }
+    }
+    Ok(Some((current, next)))
+}
+
+impl NextRound<'_> {
+    /// This round's section in the plane square to `edge_curve` at `t`, with a ball of `trial`
+    /// (0: its own, `own`, which it has again after): the centre and the two rails, where the
+    /// rails lie on its two faces, one on each, so the ball rests on them there. `None` where
+    /// no section is found or a rail is off them.
+    ///
+    /// # Errors
+    /// Those of the section solve, the drops and the classifications.
+    fn section(
+        &mut self,
+        k: &Kernel,
+        target: &mut Brep,
+        cache: &BandCutCache,
+        edge_curve: &Curve,
+        own: f64,
+        t: f64,
+        trial: f64,
+    ) -> Result<Option<[Point3; 3]>> {
+        if trial > 0.0 && !set_ball_radius(self.solver, trial)? {
+            return Ok(None);
+        }
+        let solved = section_points(k, target, self.solver, edge_curve, t, None, false);
+        if trial > 0.0 {
+            // the round's own radius back, whatever the solve did
+            let _ = set_ball_radius(self.solver, own);
+        }
+        let Some((_, points)) = solved? else {
+            return Ok(None);
+        };
+        let [_, rail1, rail2] = points;
+        let on1 = faces_under(k, target, cache, &self.faces, rail1)?;
+        let on2 = faces_under(k, target, cache, &self.faces, rail2)?;
+        let each_on_its_own = on1.iter().any(|a| on2.iter().any(|b| a != b));
+        Ok(each_on_its_own.then_some(points))
+    }
+}
+
+/// Those of `faces` that `point` lies on, inside or on the boundary.
+///
+/// # Errors
+/// Those of the drops and the classifications.
+fn faces_under(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &BandCutCache,
+    faces: &[FaceId],
+    point: Point3,
+) -> Result<Vec<FaceId>> {
+    let tolerance = target.tolerance();
+    let mut under = Vec::new();
+    for face in cache.faces.iter().filter(|face| faces.contains(&face.id)) {
+        let within = face::p2::uv_domain(target, face.id)?;
+        if point_on_face(
+            k,
+            target,
+            face.id,
+            &face.surface,
+            &within,
+            &face.domain,
+            point,
+            tolerance,
+            tolerance,
+            false,
+        )? {
+            under.push(face.id);
+        }
+    }
+    Ok(under)
+}
+
 /// One section judged by `keeps`.
 #[derive(Debug, Clone, Copy, Default)]
 struct Section {
@@ -717,6 +882,7 @@ fn keeps_material_nearest(
     target: &mut Brep,
     cache: &mut BandCutCache,
     solver: &mut SolverObject,
+    next: &mut [NextRound<'_>],
     edge_curve: &Curve,
     chord: bool,
     own: f64,
@@ -731,6 +897,7 @@ fn keeps_material_nearest(
         target,
         cache,
         solver,
+        next,
         edge_curve,
         chord,
         own,
@@ -749,6 +916,7 @@ fn keeps_material_nearest(
         target,
         cache,
         solver,
+        next,
         edge_curve,
         chord,
         own,
@@ -775,12 +943,13 @@ fn keeps(
     target: &mut Brep,
     cache: &mut BandCutCache,
     solver: &mut SolverObject,
+    next: &mut [NextRound<'_>],
     edge_curve: &Curve,
     chord: bool,
     own: f64,
     t: f64,
     trial: f64,
-    judge: Judge<'_>,
+    mut judge: Judge<'_>,
     near: &mut Option<TsectPnt>,
     from_near: bool,
 ) -> Result<Section> {
@@ -836,14 +1005,34 @@ fn keeps(
     let p = edge_curve.evaluate_point(k, t)?;
     out.setback = p.distance(rail1);
     out.reach = p.distance(centre);
-    out.keeps = match judge {
-        Judge::KeepsMaterial(crossings) => {
-            keeps_material_behind(k, target, &*cache, centre, [rail1, rail2], chord, crossings)?
-        }
-        Judge::StaysInside(faces) => {
-            !section_breaks_through(k, target, &*cache, centre, [rail1, rail2], chord, faces)?
-        }
+    out.keeps = judge.holds(k, target, cache, centre, [rail1, rail2], chord)?;
+    if out.keeps || next.is_empty() {
+        return Ok(out);
+    }
+    // near an end the ball may rest on the faces of the round the edge runs on into, off both
+    // of the solver's own: that ball is the blend's section there
+    let Some(edgeuse) = solver.base().edgeuse(0)? else {
+        return Ok(out);
     };
+    let Some(edge) = eu::edge(target, edgeuse)? else {
+        return Ok(out);
+    };
+    let own_faces = edge::faces(target, edge, None)?;
+    for rail in [rail1, rail2] {
+        if !faces_under(k, target, cache, &own_faces, rail)?.is_empty() {
+            return Ok(out);
+        }
+    }
+    for round in next {
+        if let Some([centre, rail1, rail2]) =
+            round.section(k, target, cache, edge_curve, own, t, trial)?
+        {
+            out.keeps = judge.holds(k, target, cache, centre, [rail1, rail2], chord)?;
+            out.setback = p.distance(rail1);
+            out.reach = p.distance(centre);
+            return Ok(out);
+        }
+    }
     Ok(out)
 }
 
@@ -855,6 +1044,28 @@ enum Judge<'a> {
     KeepsMaterial(&'a mut PlaneCrossings),
     /// `section_breaks_through` false, with these faces.
     StaysInside(&'a ThroughFaces),
+}
+
+impl Judge<'_> {
+    /// The judgement of the section of `centre` and `rails`.
+    fn holds(
+        &mut self,
+        k: &Kernel,
+        target: &mut Brep,
+        cache: &BandCutCache,
+        centre: Point3,
+        rails: [Point3; 2],
+        chord: bool,
+    ) -> Result<bool> {
+        match self {
+            Judge::KeepsMaterial(crossings) => {
+                keeps_material_behind(k, target, cache, centre, rails, chord, crossings)
+            }
+            Judge::StaysInside(faces) => Ok(!section_breaks_through(
+                k, target, cache, centre, rails, chord, faces,
+            )?),
+        }
+    }
 }
 
 /// The faces `section_breaks_through` tells apart (WR-707, not the fork's).
@@ -2498,10 +2709,18 @@ pub(crate) fn band_cuts_the_part_cached(
     solver: &mut SolverObject,
     cache_slot: &mut Option<BandCutCache>,
 ) -> Result<Option<BandCut>> {
-    let Some(mut sections) = band_sections(k, target, solver, cache_slot)? else {
+    let Some(mut sections) = band_sections(k, target, solver, &mut [], cache_slot)? else {
         return Ok(None);
     };
-    band_cut_of(k, target, solver, cache_slot, &mut sections, [false; 2])
+    band_cut_of(
+        k,
+        target,
+        solver,
+        &mut [],
+        cache_slot,
+        &mut sections,
+        [false; 2],
+    )
 }
 
 /// The sections [`band_cuts_the_part`] judges along a convex blend's edge: at the middles of
@@ -2611,6 +2830,7 @@ pub(crate) fn band_sections(
     k: &Kernel,
     target: &mut Brep,
     solver: &mut SolverObject,
+    next: &mut [NextRound<'_>],
     cache_slot: &mut Option<BandCutCache>,
 ) -> Result<Option<BandSections>> {
     let base = solver.base();
@@ -2700,6 +2920,7 @@ pub(crate) fn band_sections(
             target,
             cache,
             solver,
+            next,
             &curve,
             chord,
             own,
@@ -2810,6 +3031,7 @@ pub(crate) fn band_cut_of(
     k: &Kernel,
     target: &mut Brep,
     solver: &mut SolverObject,
+    next: &mut [NextRound<'_>],
     cache_slot: &mut Option<BandCutCache>,
     s: &mut BandSections,
     beyond: [bool; 2],
@@ -2858,7 +3080,7 @@ pub(crate) fn band_cut_of(
             let mut tr = 0.5 * radius;
             while tr > 1.0e-6 * radius {
                 let judged = keeps_material_nearest(
-                    k, target, cache, solver, curve, chord, own, t, tr, crossings, &mut at,
+                    k, target, cache, solver, next, curve, chord, own, t, tr, crossings, &mut at,
                 )?;
                 if judged.found && judged.keeps {
                     lo = tr;
@@ -2872,7 +3094,7 @@ pub(crate) fn band_cut_of(
             while i < BISECTIONS && lo > 0.0 {
                 let mid = 0.5 * (lo + hi);
                 let judged = keeps_material_nearest(
-                    k, target, cache, solver, curve, chord, own, t, mid, crossings, &mut at,
+                    k, target, cache, solver, next, curve, chord, own, t, mid, crossings, &mut at,
                 )?;
                 if judged.found && judged.keeps {
                     lo = mid;
@@ -2915,13 +3137,14 @@ pub fn band_breaks_through_the_part(
     target: &mut Brep,
     solver: &mut SolverObject,
 ) -> Result<Option<BandCut>> {
-    band_breaks_through_the_part_cached(k, target, solver, Vec::new(), &mut None)
+    band_breaks_through_the_part_cached(k, target, solver, &mut [], Vec::new(), &mut None)
 }
 
 pub(crate) fn band_breaks_through_the_part_cached(
     k: &Kernel,
     target: &mut Brep,
     solver: &mut SolverObject,
+    next: &mut [NextRound<'_>],
     fills: Vec<ConcaveFill>,
     cache_slot: &mut Option<BandCutCache>,
 ) -> Result<Option<BandCut>> {
@@ -3057,6 +3280,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 target,
                 cache,
                 solver,
+                next,
                 &curve,
                 chord,
                 own,
@@ -3081,6 +3305,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 target,
                 cache,
                 solver,
+                next,
                 &curve,
                 chord,
                 own,
@@ -3104,6 +3329,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 target,
                 cache,
                 solver,
+                next,
                 &curve,
                 chord,
                 own,
@@ -3129,6 +3355,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 target,
                 cache,
                 solver,
+                next,
                 &curve,
                 chord,
                 own,
@@ -3253,6 +3480,7 @@ mod tests {
     /// defect, for both entries.
     #[test]
     fn a_solver_edge_use_without_an_edge_is_the_callers_input() {
+        use crate::blend::fillet_executive::session::tangent_rollover::point_on_face;
         use crate::blend::fillet_executive::session::SolverObject;
         use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId};
         use crate::blend::fillet_standard_solver::p1::constant_radius_from_edgeuse;

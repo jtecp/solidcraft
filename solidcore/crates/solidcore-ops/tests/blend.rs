@@ -16721,12 +16721,25 @@ fn rounded_in_turn(body: &Body, rim: &[[f64; 3]], big_r: f64, rest: &[[f64; 3]],
 /// top with a sharp edge; within the integral's own error and that of the two volumes. At
 /// 0.001 degrees that is the square corner's volume too (it changes by less than 1e-3 there):
 /// the exact 0 degrees keeps its tight patch, which takes off 1.42 mm^3 more at R 8 with r 3.
+///
+/// R 8 with r 6 at 5 and 15 degrees was refused as breaking through a wall: near the mitre's
+/// lower end the ball already rests on the two walls, and the check looked for it on the rim
+/// rounds run on past the lines where they end on the walls, where it lies deep in the part.
+/// Four corners take 345.934890 and 327.725048 there.
 #[test]
 fn a_smaller_round_between_leaning_walls_runs_on_along_the_rim_rounds_mitre() {
     rig_fixes();
-    for (r, known) in [(1.0, 7.926_424), (3.0, 71.769_826)] {
-        let (corner, error) = unreached(25.0, 8.0, r);
-        assert!((4.0 * corner - known).abs() < 5e-7 + 4.0 * error, "r {r}");
+    for (draft, r, known) in [
+        (25.0, 1.0, 7.926_424),
+        (25.0, 3.0, 71.769_826),
+        (5.0, 6.0, 345.934_890),
+        (15.0, 6.0, 327.725_048),
+    ] {
+        let (corner, error) = unreached(draft, 8.0, r);
+        assert!(
+            (4.0 * corner - known).abs() < 1e-6 + 4.0 * error,
+            "{draft} deg, r {r}"
+        );
     }
     let mut cells = vec![(25.0, 8.0, 1.0), (25.0, 8.0, 3.0)];
     for draft in [0.001, 5.0, 15.0, 25.0] {
@@ -16738,10 +16751,7 @@ fn a_smaller_round_between_leaning_walls_runs_on_along_the_rim_rounds_mitre() {
             (8.0, 3.0),
             (8.0, 6.0),
         ] {
-            // at 5 and 15 degrees R 8 with r 6 is the test below's
-            let refused = r > 3.0 && (draft == 5.0 || draft == 15.0);
-            let first = draft == 25.0 && big_r == 8.0 && r < 6.0;
-            if !refused && !first {
+            if !(draft == 25.0 && big_r == 8.0 && r < 6.0) {
                 cells.push((draft, big_r, r));
             }
         }
@@ -16781,59 +16791,73 @@ fn a_smaller_round_between_leaning_walls_runs_on_along_the_rim_rounds_mitre() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A known limit beside tangency-labs/solidcraft#36776: R 8 round the top with r 6 on the corner
-/// edges at 5 and 15 degrees is refused, and the body stays as it was. It got a setback corner
-/// before, which took off 456.763 and 504.303 mm^3 at four corners; the right volumes are
-/// [`unreached`]'s, 345.934890 and 327.725048 with 18 faces: a ball smaller than the rim's always
-/// fits along their mitre. The fillet session reads the round there as breaking through a wall
-/// (`band_cuts.rs`, `band_breaks_through_the_part`). Near the mitre's lower end the ball already
-/// rests on the two walls, and that check looks for it on the rim's two cylinders, run on past
-/// the lines where they end on the walls: a ball the round does not have. When it judges the ball
-/// on the walls, these cells go into the grid of
-/// [`a_smaller_round_between_leaning_walls_runs_on_along_the_rim_rounds_mitre`].
+/// The corner of [`a_smaller_round_between_leaning_walls_runs_on_along_the_rim_rounds_mitre`] on
+/// a hollow part, open below, its walls and its top 3 thick: the round takes off what it takes
+/// off the solid part ([`unreached`]), as it stays clear of the hollow. Along the corner edge of
+/// two walls it reaches `(sec a - 1) r` in from the edge, `a` half the turn between the walls:
+/// 0.41 r on square walls, less where they lean, so at most 2.1 at r 5, and the hollow's edge
+/// lies `3 sec a` in, 4.2 (4.1 at 15 degrees). It takes less along the rim rounds' mitre, where
+/// the turn is smaller, and the hollow's corner lies deeper. Refused before from about r 4.4 as
+/// breaking through the wall: near the mitre's lower end the check looked for the ball on the rim
+/// rounds run on past the walls' tops.
 #[test]
-fn a_corner_round_three_quarters_of_the_rims_is_refused_at_some_drafts() {
+fn a_smaller_round_between_thin_leaning_walls_stays_out_of_the_hollow() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
     rig_fixes();
-    let (big_r, r) = (8.0, 6.0);
-    let options = BlendOptions {
-        turn: Turn::MitreFirst,
-        ..BlendOptions::default()
+    let wall = 3.0;
+    let hollow = |draft: f64| {
+        let t = det::tan(draft.to_radians());
+        // the walls' inner planes, 3 in, where they meet z = -1
+        let inset = 19.0 * t - wall / det::cos(draft.to_radians());
+        let (hx, hy) = (25.0 + inset, 15.0 + inset);
+        let p = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]];
+        let outline: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: [p[i][0], p[i][1], -1.0],
+                end: [p[(i + 1) % 4][0], p[(i + 1) % 4][1], -1.0],
+            })
+            .collect();
+        let core = extrude(
+            &outline,
+            [0.0, 0.0, 1.0],
+            15.0 - wall,
+            draft.to_radians(),
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        boolean(leaning_box(draft, false), core, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
     };
-    for (draft, right) in [(5.0, 345.934_890), (15.0, 327.725_048)] {
-        let (corner, error) = unreached(draft, big_r, r);
-        assert!(
-            (4.0 * corner - right).abs() < 1e-6 + 4.0 * error,
-            "{draft} deg"
-        );
-        let body = leaning_box(draft, false);
+    let mut wrong = Vec::new();
+    for (draft, big_r, r) in [
+        (0.001, 6.0, 5.0),
+        (5.0, 6.0, 4.5),
+        (5.0, 6.0, 5.0),
+        (15.0, 6.0, 5.0),
+    ] {
+        let body = hollow(draft);
         let (rim, walls) = leaning_box_edges(draft, false);
-        for (rim, walls) in [
-            (&rim[..], &walls[..]),
-            (&rim[..], &walls[1..2]),
-            (&rim[..3], &walls[..2]),
-        ] {
-            let at = format!("{draft} deg, {} corners", walls.len());
-            let b = body.copy().unwrap();
-            let edges: Vec<usize> = rim.iter().chain(walls).map(|&p| edge_at(&b, p)).collect();
-            let sizes: Vec<f64> = std::iter::repeat_n(big_r, rim.len())
-                .chain(std::iter::repeat_n(r, walls.len()))
-                .collect();
-            let refused = blend_with(
-                &b,
-                Blend::Round,
-                &edges,
-                &sizes,
-                &[],
-                Corners::Filled,
-                options,
-            );
-            assert!(
-                matches!(refused, Err(Error::TooLarge { .. })),
-                "{at}: {refused:?}"
-            );
-            assert_eq!(b.counts().unwrap(), body.counts().unwrap(), "{at}");
+        let (corner, error) = unreached(draft, big_r, r);
+        for (walls, faces) in [(&walls[..], 23), (&walls[1..2], 17)] {
+            let at = format!("{draft} deg, R {big_r}, r {r}, {} corners", walls.len());
+            let before = rounded_together(&body, &[(&rim, big_r)], &at);
+            let after = rounded_together(&body, &[(&rim, big_r), (walls, r)], &at);
+            let (was, now) = (before.volume(1e-10).unwrap(), after.volume(1e-10).unwrap());
+            let want = walls.len() as f64 * corner;
+            let bound = 1e-10 * (was + now) + walls.len() as f64 * error;
+            let made = after.counts().unwrap()[0];
+            let off = (was - now - want).abs();
+            if off.is_nan() || off >= bound || made != faces {
+                wrong.push(format!(
+                    "{at}: {} off against {want}, within {bound:.1e}; {made} faces against {faces}",
+                    was - now
+                ));
+            }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The same corner in a pocket (tangency-labs/solidcraft#36776): the opening is the frustum of
