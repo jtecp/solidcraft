@@ -1,4 +1,5 @@
 use crate::Session;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -1898,7 +1899,7 @@ fn the_caps_of_an_extrude_to_a_plane_that_tilts_keep_their_sketches_and_rounds()
                 run(&mut s, "solid.fillet", json!({"edges": [[5, 0, 0]], "radius": 1}));
                 round = 10.0 * (1.0 - pi / 4.0);
             } else {
-                let z = if on == "start" { 0.0 } else { way * 20.0 + 5.0 * from.to_radians().tan() };
+                let z = if on == "start" { 0.0 } else { way * 20.0 + 5.0 * from.to_radians().det_tan() };
                 run(&mut s, "sketch.create", json!({"plane": {"face": [5, 5, z]}, "name": "Mark"}));
                 run(&mut s, "sketch.circle.center", json!({"center": [5, 5], "radius": 2}));
                 run(&mut s, "sketch.finish", json!({}));
@@ -1908,12 +1909,12 @@ fn the_caps_of_an_extrude_to_a_plane_that_tilts_keep_their_sketches_and_rounds()
             assert!(s.model.results.iter().all(|r| r.error.is_none()), "{case}: {:?}", s.model.results);
             let st = s.model.state();
             let volume = |name: &str| solidcraft_kernel::measure(&st.body(name).unwrap().body).unwrap().volume;
-            let want = 2000.0 + way * 500.0 * to.to_radians().tan() - round;
+            let want = 2000.0 + way * 500.0 * to.to_radians().det_tan() - round;
             assert!((volume("Block") - want).abs() < 0.01, "{case}: {} mm3, want {want}", volume("Block"));
             if on != "round" {
                 assert!((volume("Peg") - 12.0 * pi).abs() < 0.01, "{case}: {} mm3", volume("Peg"));
                 let normal = st.sketches.iter().find(|x| x.name == "Mark").unwrap().plane.normal();
-                let tilt = if on == "start" { 1.0 } else { to.to_radians().cos() };
+                let tilt = if on == "start" { 1.0 } else { to.to_radians().det_cos() };
                 assert!((normal.z.abs() - tilt).abs() < 1e-9, "{case}: {normal:?}");
             }
         }
