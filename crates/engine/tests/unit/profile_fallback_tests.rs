@@ -86,6 +86,23 @@ fn an_extrude_survives_a_side_deleted_and_drawn_again() {
     }
 }
 
+/// The same with a pocket below the plate that cuts its bottom side into three pieces, which the
+/// pick lists one by one: whichever side is drawn again, the bottom one too, the plate is found.
+#[test]
+fn an_extrude_survives_a_side_drawn_again_beside_one_in_pieces() {
+    for (side, line) in [("l3", [[40, 20], [0, 20]]), ("l1", [[0, 0], [40, 0]])] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, -10], [30, -10], [30, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": "10 mm", "profiles": [{"point": [20, 10]}], "name": "E1"}));
+        assert_eq!(result(&s, "E1"), (None, None));
+        edit(&mut s, &[("sketch.delete", json!({"entities": [side]})), ("sketch.line", json!({"points": line}))]);
+        assert_survives(&s, "E1", 8000.0, "shares 3 of its 4 curves");
+    }
+}
+
 /// A notch trimmed out of the top side adds curves to the outline: the profile still has all four
 /// sides and takes the notch with it.
 #[test]

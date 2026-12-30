@@ -768,6 +768,14 @@ fn is_analytic_loop(sketch: &solidcraft_sketch::Sketch, curves: &[String]) -> bo
     !curves.is_empty() && curves.iter().all(|id| is_analytic(sketch, id))
 }
 
+/// [`is_analytic_loop`] for a saved pick some of whose curves may be deleted since. Sides
+/// (`sided`) are saved only for a loop of analytic curves ([`curve_sides`]), so with them a curve
+/// that is gone was one too.
+fn was_analytic_loop(sketch: &solidcraft_sketch::Sketch, curves: &[String], sided: Option<&[SidedCurve]>) -> bool {
+    let gone = |id: &String| !sketch.curves.iter().any(|curve| &curve.id == id);
+    is_analytic_loop(sketch, curves) || (sided.is_some() && curves.iter().all(|id| gone(id) || is_analytic(sketch, id)))
+}
+
 /// Whether curve `id` is an output of one of the sketch's free-form offsets.
 fn is_freeform_offset_output(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
     sketch.is_freeform_offset_output(id)
@@ -812,7 +820,7 @@ fn quoted(ids: &[String]) -> String {
 /// an analytic one does.
 fn fallback_loop(ss: &SolvedSketch, curves: &[String], sided: Option<&[SidedCurve]>, out: &StaysOut) -> Option<(Vec<usize>, String)> {
     let sketch = &ss.sketch;
-    let analytic_loop = is_analytic_loop(sketch, curves);
+    let analytic_loop = was_analytic_loop(sketch, curves, sided);
     let deduped: Vec<String> = if analytic_loop {
         let mut seen = BTreeSet::new();
         curves.iter().filter(|id| seen.insert(id.as_str())).cloned().collect()
@@ -1125,8 +1133,12 @@ fn selection_indices_in(
                     // Repeated saved IDs of free curves identify exact graph spans. Their
                     // multiplicity must not silently turn into a whole-source certificate on
                     // resize. Lines, arcs and circles are exempt: how many pieces such a curve is
-                    // cut into changes with every line drawn across it (#9368).
-                    if repeated && !is_analytic_loop(&ss.sketch, curves) && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
+                    // cut into changes with every line drawn across it (#9368), and one of them deleted
+                    // since is no free curve.
+                    let saved = saved_sides(loops, sides, k);
+                    if repeated
+                        && !was_analytic_loop(&ss.sketch, curves, saved)
+                        && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
                     {
                         // A spline cut into more or fewer pieces along the region: the same region.
                         // Only while a feature is evaluated: a command's pick stays exact.
@@ -1154,7 +1166,6 @@ fn selection_indices_in(
                         Err(error) => {
                             // Twins a change made (#23291): the curves bound several profiles
                             // now, and the sides saved with the loop name the one picked.
-                            let saved = saved_sides(loops, sides, k);
                             if matches!(error, solidcraft_sketch::CurvePick::Ambiguous(_))
                                 && let Some(index) = saved.and_then(|sided| sided_twin(ss, sided))
                             {
