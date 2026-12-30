@@ -586,6 +586,32 @@ pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)]
     model_xml_placed(objects, &BTreeMap::new(), parts, metadata, parts_as)
 }
 
+/// Each part's members of `count` objects that it is written with, in the order given: a member
+/// already in an earlier part, out of range or named twice is left out, and a part left with fewer
+/// than two is not made.
+fn kept_parts(count: usize, parts: &[(String, Vec<usize>)]) -> Vec<(&String, Vec<usize>)> {
+    let mut taken = vec![false; count];
+    let mut out: Vec<(&String, Vec<usize>)> = Vec::new();
+    for (name, members) in parts {
+        let mut kept: Vec<usize> = Vec::new();
+        for &k in members {
+            if taken.get(k) == Some(&false) && !kept.contains(&k) {
+                kept.push(k);
+            }
+        }
+        if kept.len() < 2 {
+            continue;
+        }
+        for &k in &kept {
+            if let Some(slot) = taken.get_mut(k) {
+                *slot = true;
+            }
+        }
+        out.push((name, kept));
+    }
+    out
+}
+
 /// [`model_xml_parts_as`], with `copies`: the objects, by index, that are another object's mesh
 /// moved. Of such an object only the name is read; it is written as an object of that name with
 /// that mesh as its one component, or in a part as a component of the part. With copies, parts
@@ -634,27 +660,14 @@ fn model_xml_placed(
         }
         x.push_str("  </basematerials>\n");
     }
-    // Each part's kept members, in the order given (a member already in an earlier part, out of
-    // range or named twice is left out), and the parts written as one mesh.
+    let kept_parts = kept_parts(objects.len(), parts);
     let mut in_part = vec![false; objects.len()];
-    let mut kept_parts: Vec<(&String, Vec<usize>)> = Vec::new();
-    for (name, members) in parts {
-        let mut kept: Vec<usize> = Vec::new();
-        for &k in members {
-            if k < objects.len() && !in_part[k] && !kept.contains(&k) {
-                kept.push(k);
-            }
+    for &k in kept_parts.iter().flat_map(|(_, kept)| kept) {
+        if let Some(slot) = in_part.get_mut(k) {
+            *slot = true;
         }
-        if kept.len() < 2 {
-            continue;
-        }
-        for &k in &kept {
-            in_part[k] = true;
-        }
-        kept_parts.push((name, kept));
     }
-    let one_mesh =
-        |members: &[usize]| parts_as == PartsAs::OneMesh && copies.is_empty() && members.iter().all(|&k| objects.get(k).is_some_and(|o| !o.tagged()));
+    let one_mesh = |members: &[usize]| written_as_one_mesh(objects, copies, members, parts_as);
     let mut merged = vec![false; objects.len()];
     for (_, kept) in kept_parts.iter().filter(|(_, kept)| one_mesh(kept)) {
         for &k in kept {
@@ -737,6 +750,65 @@ fn model_xml_placed(
     }
     x.push_str(" </build>\n</model>\n");
     x
+}
+
+/// The filament each object prints with: the distinct body colours numbered from 1, in the order
+/// the objects are written. An object with no colour counts as a colour of its own, and a copy has
+/// the filament of the mesh it places. `None` when one filament prints every object, or when there
+/// are more colours than [`MAX_FILAMENTS`]: a slicer is then left to its own choice.
+fn filaments(objects: &[MeshObject], copies: &BTreeMap<usize, MeshCopy>) -> Option<Vec<usize>> {
+    let mut colours: Vec<Option<[u8; 3]>> = Vec::new();
+    let mut out = Vec::with_capacity(objects.len());
+    for k in 0..objects.len() {
+        let o = objects.get(copies.get(&k).map_or(k, |c| c.of))?;
+        let colour = o.color.map(|c| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+        let at = colours.iter().position(|c| *c == colour).unwrap_or_else(|| {
+            colours.push(colour);
+            colours.len() - 1
+        });
+        out.push(at + 1);
+    }
+    (2..=MAX_FILAMENTS).contains(&colours.len()).then_some(out)
+}
+
+/// The slicer settings ([`SLICER_SETTINGS`]) that give each body its filament, for the objects
+/// [`model_xml_placed`] writes from the same arguments. Bambu Studio and OrcaSlicer take the
+/// filament of an object or a part from here, not from its base material. `None` when
+/// [`filaments`] has nothing to say. A part written as one mesh has one filament, its first
+/// member's.
+fn slicer_settings(objects: &[MeshObject], copies: &BTreeMap<usize, MeshCopy>, parts: &[(String, Vec<usize>)], parts_as: PartsAs) -> Option<String> {
+    let filaments = filaments(objects, copies)?;
+    let filament = |k: usize| filaments.get(k).copied().unwrap_or(1);
+    // A copy's mesh is another object's, and a part names its mesh by that object's id.
+    let mesh_id = |k: usize| copies.get(&k).map_or(k, |c| c.of) + 2;
+    let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
+    let mut object = |id: usize, name: &str, members: &[usize]| {
+        let first = members.first().map_or(1, |&k| filament(k));
+        let _ = writeln!(x, "  <object id=\"{id}\">\n    <metadata key=\"name\" value=\"{}\"/>", esc(name));
+        let _ = writeln!(x, "    <metadata key=\"extruder\" value=\"{first}\"/>");
+        for &k in members {
+            let _ = writeln!(x, "    <part id=\"{}\" subtype=\"normal_part\">", mesh_id(k));
+            let _ = writeln!(x, "      <metadata key=\"name\" value=\"{}\"/>", esc(objects.get(k).map_or("", |o| o.name.as_str())));
+            let _ = writeln!(x, "      <metadata key=\"extruder\" value=\"{}\"/>\n    </part>", filament(k));
+        }
+        x.push_str("  </object>\n");
+    };
+    let kept = kept_parts(objects.len(), parts);
+    for (k, o) in objects.iter().enumerate().filter(|(k, _)| !kept.iter().any(|(_, members)| members.contains(k))) {
+        object(k + 2, &o.name, &[k]);
+    }
+    for (n, (name, members)) in kept.iter().enumerate() {
+        let one = written_as_one_mesh(objects, copies, members, parts_as);
+        object(objects.len() + 2 + n, name, if one { members.get(..1).unwrap_or_default() } else { members });
+    }
+    x.push_str("</config>\n");
+    Some(x)
+}
+
+/// Whether a part of `members` is written as one mesh ([`PartsAs::OneMesh`]): not when the file
+/// places copies, nor when a member carries face tags.
+fn written_as_one_mesh(objects: &[MeshObject], copies: &BTreeMap<usize, MeshCopy>, members: &[usize], parts_as: PartsAs) -> bool {
+    parts_as == PartsAs::OneMesh && copies.is_empty() && members.iter().all(|&k| objects.get(k).is_some_and(|o| !o.tagged()))
 }
 
 /// One object `id` named `name` whose mesh holds the triangles of `members` of `objects`
@@ -827,8 +899,10 @@ pub(crate) fn write_3mf_placed(
         ),
         None => ("", ""),
     };
+    let settings = slicer_settings(objects, copies, parts, parts_as);
+    let config_type = if settings.is_some() { " <Default Extension=\"config\" ContentType=\"text/xml\"/>\n" } else { "" };
     let content_types = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n{png_type}</Types>\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n{png_type}{config_type}</Types>\n"
     );
     let rels = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"{MODEL_REL}\"/>\n{thumbnail_rel}</Relationships>\n"
@@ -836,7 +910,8 @@ pub(crate) fn write_3mf_placed(
     let model = model_xml_placed(objects, copies, parts, metadata, parts_as);
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let package = [("[Content_Types].xml", content_types.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("3D/3dmodel.model", model.as_bytes())];
-    for (name, data) in package.into_iter().chain(thumbnail.map(|png| ("Metadata/thumbnail.png", png))) {
+    let settings = settings.as_ref().map(|xml| (SLICER_SETTINGS, xml.as_bytes()));
+    for (name, data) in package.into_iter().chain(thumbnail.map(|png| ("Metadata/thumbnail.png", png))).chain(settings) {
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .last_modified_time(zip::DateTime::default())
@@ -1385,6 +1460,10 @@ fn in_part(name: &str, e: IoError) -> String {
     }
 }
 
+/// The most colours a 3MF gives filaments of their own ([`filaments`]): the 16 slots of four
+/// material units with four slots each.
+const MAX_FILAMENTS: usize = 16;
+
 /// Where Bambu Studio keeps a project's per-object settings, among them the objects' names (its
 /// root model's objects have none): `<config><object id="N"><metadata key="name" value="…"/>`,
 /// with `N` the root model object a build item places. The `<part>` elements inside describe the
@@ -1766,6 +1845,53 @@ pub(crate) mod tests {
         }
         let x = model_xml_parts(&objects, &[("A".into(), vec![0, 1]), ("B".into(), vec![1, 2])], &[]);
         assert!(x.contains("name=\"A\"") && !x.contains("name=\"B\""), "{x}");
+    }
+
+    /// Bodies in different colours get filaments of their own in the slicer settings: numbered from 1
+    /// in the order written, equal colours alike, a copy as its mesh, and each part of an object by
+    /// its mesh's id. One colour, or more than the slicer has slots for, writes no settings.
+    #[test]
+    fn bodies_of_different_colours_get_filaments_of_their_own() {
+        let coloured = |name: &str, color: [f32; 3]| MeshObject { color: Some(color), ..tetra(name) };
+        let (grey, black) = ([0.8, 0.8, 0.8], [0.1, 0.1, 0.1]);
+        let settings = |bytes: &[u8]| {
+            let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+            read_part(&mut zip, SLICER_SETTINGS).unwrap().map(|xml| String::from_utf8(xml).unwrap())
+        };
+        // The filament numbers in the order of the file: an object's, then its parts'.
+        let filaments = |xml: &str| -> Vec<u32> {
+            xml.split("key=\"extruder\" value=\"").skip(1).map(|r| r.split('"').next().unwrap().parse().unwrap()).collect()
+        };
+        let objects = [coloured("Block", grey), coloured("Inlay", black), coloured("Lid & rim", grey)];
+        let parts = [("Plate".to_string(), vec![0, 1])];
+        let bytes = write_3mf_parts(&objects, &parts, &[], None).unwrap();
+        let xml = settings(&bytes).unwrap();
+        // Lid & rim is object 4 on its own; Plate is object 5 with the meshes 2 and 3 as parts.
+        assert_eq!(filaments(&xml), [1, 1, 1, 1, 2], "{xml}");
+        let plate = xml.split("<object id=\"5\">").nth(1).unwrap();
+        assert!(plate.contains("<part id=\"2\" subtype=\"normal_part\">") && plate.contains("<part id=\"3\" subtype=\"normal_part\">"), "{xml}");
+        assert!(xml.contains("value=\"Lid &amp; rim\""), "{xml}");
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let types = String::from_utf8(read_part(&mut zip, "[Content_Types].xml").unwrap().unwrap()).unwrap();
+        assert!(types.contains("Extension=\"config\""), "{types}");
+        let (read, warnings) = read_3mf(&bytes).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(read.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Lid & rim", "Plate"]);
+
+        // A copy of the inlay prints as the inlay, and its part names the inlay's mesh.
+        let transform = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 5.0, 0.0, 0.0];
+        let copies = BTreeMap::from([(2, MeshCopy { of: 1, transform })]);
+        let placed = [coloured("Block", grey), coloured("Inlay", black), MeshObject { name: "Inlay 2".into(), ..MeshObject::default() }];
+        let xml = settings(&write_3mf_placed(&placed, &copies, &[], &[], None, PartsAs::Components).unwrap()).unwrap();
+        assert_eq!(filaments(&xml), [1, 1, 2, 2, 2, 2], "{xml}");
+        assert!(xml.split("<object id=\"4\">").nth(1).unwrap().contains("<part id=\"3\""), "{xml}");
+
+        let plain = [tetra("A"), tetra("B")];
+        assert_eq!(settings(&write_3mf(&plain).unwrap()), None);
+        assert_eq!(settings(&write_3mf(&[coloured("A", grey), coloured("B", grey)]).unwrap()), None);
+        let many: Vec<MeshObject> = (0..=MAX_FILAMENTS).map(|i| coloured("Body", [i as f32 / 20.0, 0.0, 0.0])).collect();
+        assert_eq!(settings(&write_3mf(&many).unwrap()), None);
+        assert!(settings(&write_3mf(&many[1..]).unwrap()).is_some());
     }
 
     /// #28199: a part written as one mesh is one object with no components, whose mesh holds the

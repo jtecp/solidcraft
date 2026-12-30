@@ -328,6 +328,11 @@ bodies as one 3MF object whose parts are those bodies. PrusaSlicer, OrcaSlicer, 
 Cura then load it as one object with a part per body, and each part can take its own filament. The
 design's own bodies, and a component with a single body, stay objects of their own.
 
+When the bodies have two to 16 different colours, the 3MF also gives each colour a filament of its
+own for Bambu Studio and OrcaSlicer: the first body's colour is filament 1, the next new colour
+filament 2, and so on. Bodies of one colour share a filament, and so do the bodies without a colour.
+A colour given to a face alone does not change the body's filament.
+
 A part placed many times is written once in a 3MF: each other placement is an object of its own
 name that places the same mesh, so the file grows with the number of different parts. A placement
 in another colour, a mirrored body, an imported mesh, a body laid on its print face, and every body
