@@ -144,6 +144,9 @@ pub(super) fn length_bound(a: I3) -> f64 {
     )))
 }
 
+/// The pieces [`Net::beside_row`] measures a strip along a side in.
+const STRIP_PIECES: u32 = 32;
+
 /// A net's point and first partials over a box of its parameters, enclosed.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Jet {
@@ -1746,9 +1749,18 @@ impl Net {
     }
 
     /// A straight, isoparametric trim along a clamped boundary of the net, to within a few
-    /// roundings of the side's parameter. The extracted control row lies on the net and the
-    /// UV trim supplies its range.
-    pub(super) fn boundary_trim(&self, trim: &Curve) -> Result<Option<(BSplineCurve, Extent1d)>> {
+    /// roundings of the side's parameter, or everywhere within `tolerance` of the side's row in
+    /// space ([`Net::beside_row`]). The extracted control row lies on the net and the UV trim
+    /// supplies its range.
+    ///
+    /// # Errors
+    ///
+    /// A cancel; those of the extraction.
+    pub(super) fn boundary_trim(
+        &self,
+        trim: &Curve,
+        tolerance: f64,
+    ) -> Result<Option<(BSplineCurve, Extent1d)>> {
         let line;
         let form = match trim.kind() {
             CurveKind::BSpline(form) => form,
@@ -1784,6 +1796,10 @@ impl Net {
             (u, Direction::V, a.y, b.y, (v0, v1))
         } else if let Some(v) = along(a.y, b.y, (v0, v1)) {
             (v, Direction::U, a.x, b.x, (u0, u1))
+        } else if let Some(u) = self.beside_row(true, [(a.y, a.x), (b.y, b.x)], tolerance)? {
+            (u, Direction::V, a.y, b.y, (v0, v1))
+        } else if let Some(v) = self.beside_row(false, [(a.x, a.y), (b.x, b.y)], tolerance)? {
+            (v, Direction::U, a.x, b.x, (u0, u1))
         } else {
             return Ok(None);
         };
@@ -1808,6 +1824,64 @@ impl Net {
             BSplineCurve::from_nurb(curve, 3, false),
             Extent1d::from_min_max(lo, hi),
         )))
+    }
+
+    /// The side (`in_u`: a u side, else a v side) whose row a straight trim runs beside
+    /// everywhere within `tolerance`, as that side's parameter: a round's edge refitted against
+    /// a wall lies that far off the round's own boundary, not a few roundings. `ends` are the
+    /// trim's ends, each `(along the row, across it)`. Two points of the net at one parameter
+    /// along the row are at most their parameters' difference across it times the largest
+    /// partial across it apart, enclosed over the whole strip between trim and side.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    fn beside_row(&self, in_u: bool, ends: [(f64, f64); 2], tolerance: f64) -> Result<Option<f64>> {
+        let [across, along] = if in_u {
+            self.range
+        } else {
+            [self.range[1], self.range[0]]
+        };
+        let [(s0, t0), (s1, t1)] = ends;
+        if ![s0, s1, t0, t1].iter().all(|x| x.is_finite()) {
+            return Ok(None);
+        }
+        let inside = |x: f64, (lo, hi): (f64, f64)| x.max(lo).min(hi);
+        let (s0, s1) = (inside(s0, along), inside(s1, along));
+        let (low, high) = (s0.min(s1), s0.max(s1));
+        'sides: for side in [across.0, across.1] {
+            let off = (Ivl::from(t0) - Ivl::from(side))
+                .mag()
+                .max((Ivl::from(t1) - Ivl::from(side)).mag());
+            // past the side there is no net to measure on
+            let (t0, t1) = (inside(t0, across), inside(t1, across));
+            let between = Ivl::new(side.min(t0).min(t1), side.max(t0).max(t1));
+            // in pieces: a rational net's partial is enclosed far too wide over a whole row
+            let at = |i: u32| low + (high - low) * (f64::from(i) / f64::from(STRIP_PIECES));
+            for i in 0..STRIP_PIECES {
+                let end = if i + 1 == STRIP_PIECES {
+                    high
+                } else {
+                    at(i + 1)
+                };
+                let strip = Ivl::new(at(i).min(end), end);
+                let jet = if in_u {
+                    self.jet(between, strip)?
+                } else {
+                    self.jet(strip, between)?
+                };
+                let Some(jet) = jet else {
+                    continue 'sides;
+                };
+                let partial = length_bound(if in_u { jet.su } else { jet.sv });
+                let apart = (Ivl::from(off) * Ivl::from(partial)).hi;
+                if apart.is_nan() || apart > tolerance {
+                    continue 'sides;
+                }
+            }
+            return Ok(Some(side));
+        }
+        Ok(None)
     }
 
     /// The sides (`BoxSide::ALL` order) whose boundary row lies on the plane `plane` within
@@ -3947,7 +4021,7 @@ mod tests {
         let trim = |a: (f64, f64), b: (f64, f64)| {
             let at = |(u, v): (f64, f64)| Vec3::new(u, v, 0.0);
             let line = BSplineCurve::create_line_segment(2, at(a), at(b)).unwrap();
-            n.boundary_trim(&Curve::from(line)).unwrap()
+            n.boundary_trim(&Curve::from(line), 0.0).unwrap()
         };
         for (a, b, lo, hi) in [
             ((1.0, 0.25), (1.0, 0.75), 0.25, 0.75),
@@ -3962,6 +4036,31 @@ mod tests {
         }
         assert!(trim((1.0 - 1e-12, 0.25), (1.0 - 1e-12, 0.75)).is_none());
         assert!(trim((1.0, 0.25), (1.0 - 1e-12, 0.75)).is_none());
+    }
+
+    /// A trim that runs askew of the quarter cylinder's side u = 1 is its row there where it
+    /// stays within the tolerance in space. At u = 1 the arc's speed is 2 w |P₂ − P₁| = 2√2
+    /// (the last leg is 2 long, w = 1/√2), so an end a millionth inside is 2.83e-6 off:
+    /// the row for 3e-6, no trim of it for 2.7e-6. The row is the exact line x = 0, y = 2, not
+    /// the trim. The same trim along v = 0, whose rulings are 3 long, is 3e-6 off.
+    #[test]
+    fn a_trim_within_the_tolerance_of_a_side_is_that_sides() {
+        let k = Kernel::default();
+        let n = net(&k, &quarter_cylinder());
+        let trim = |a: (f64, f64), b: (f64, f64), tolerance: f64| {
+            let at = |(u, v): (f64, f64)| Vec3::new(u, v, 0.0);
+            let line = BSplineCurve::create_line_segment(2, at(a), at(b)).unwrap();
+            n.boundary_trim(&Curve::from(line), tolerance).unwrap()
+        };
+        let (a, b) = ((1.0, 0.25), (1.0 - 1e-6, 0.75));
+        let (row, over) = trim(a, b, 3e-6).unwrap();
+        assert_eq!((over.min(), over.max()), (0.25, 0.75));
+        let p = Curve::from(row).evaluate_point(&k, 0.5).unwrap();
+        assert!((p - Vec3::new(0.0, 2.0, 1.5)).length() < 1e-14, "{p:?}");
+        assert!(trim(a, b, 2.7e-6).is_none());
+        let (a, b) = ((0.25, 1e-6), (0.75, 0.0));
+        assert!(trim(a, b, 3.1e-6).is_some());
+        assert!(trim(a, b, 2.9e-6).is_none());
     }
 
     /// A boundary row on a plane is the corner's only where it passes the corner's vertex:

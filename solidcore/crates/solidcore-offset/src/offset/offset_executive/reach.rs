@@ -6122,12 +6122,14 @@ fn kept_rail_corner(
     let mut nearest = None;
     for e in vertex_edges_between(b, at.vertex, quadric, face)? {
         k.check_cancelled(LOCAL_OP)?;
+        // the edge is anywhere within its own tolerance, so its trim is too
+        let tolerance = edge::tolerance(b, e)?.max(at.tolerance);
         for eu in edge::edgeuses(b, e, None, Some(EntityRef::Face(face)))? {
             k.check_cancelled(LOCAL_OP)?;
             let (Some(trim), _) = eu::uv_trim_curve(b, eu)? else {
                 continue;
             };
-            let Some((rail, interval)) = net.boundary_trim(trim)? else {
+            let Some((rail, interval)) = net.boundary_trim(trim, tolerance)? else {
                 continue;
             };
             let Some(nurb) = rail.gw_nurb() else {
