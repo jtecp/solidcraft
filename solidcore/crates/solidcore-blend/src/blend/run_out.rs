@@ -1777,6 +1777,14 @@ pub fn same_volume(a: f64, b: f64) -> bool {
     (a - b).abs() <= SAME_VOLUME * a.abs().max(b.abs())
 }
 
+/// Whether blends of a part of volume `whole`, which leave `alone` one at a time and `together` in
+/// turns, each take all of their own: they do not meet ([`same_volume`]).
+#[must_use]
+pub fn all_apart(whole: f64, alone: &[f64], together: f64) -> bool {
+    let left = alone.iter().fold(whole, |left, one| left - (whole - one));
+    same_volume(together, left)
+}
+
 /// The relative difference [`same_volume`] allows: a flat-faced part's volume comes out of the
 /// booleans and of the executives to a few units in the last places, a blend that stops at its
 /// edge's end where the bar runs on differs by far more.

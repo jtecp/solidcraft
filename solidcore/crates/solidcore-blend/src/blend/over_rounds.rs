@@ -109,7 +109,7 @@ pub fn plan(
     picked: &[EdgeId],
     radius: f64,
 ) -> Result<Option<OverRounds>> {
-    if !(2..=3).contains(&picked.len()) || !(radius.is_finite() && radius > 0.0) {
+    if !(2..=3).contains(&picked.len()) || !radius.is_finite() || radius <= 0.0 {
         return Ok(None);
     }
     let zone = b.tolerance();
@@ -290,12 +290,11 @@ impl OverRounds {
                     && (origin - self.centre).cross(self.axis).length() <= self.zone
                     && (radius - self.radius).abs() <= self.zone
             }
-            Some(Side::Plane(..)) => false,
             Some(Side::Ring(centre, along)) => {
                 along.cross(self.axis).length() <= SAME_DIRECTION
                     && (centre - self.centre).cross(self.axis).length() <= self.zone
             }
-            None => false,
+            Some(Side::Plane(..)) | None => false,
         })
     }
 

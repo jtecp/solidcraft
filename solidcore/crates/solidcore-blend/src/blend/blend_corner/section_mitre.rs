@@ -535,6 +535,10 @@ struct MitreEnds {
     tol: f64,
 }
 
+/// A mitre built between two blends: its curve, its traces on the two surfaces, and the stations
+/// at its ends.
+type Mitre = (Curve, [Curve; 2], Station, Station);
+
 /// The mitre's curve and its two trims through its stations, proved on both rounds, with the
 /// stations at X and S. Its stations are the rounds' crossings ([`meet`]), or, with `straight`,
 /// the points of the straight run from X to S in the first round's parameters ([`beside`]). `None`
@@ -549,7 +553,7 @@ fn mitre_through(
     surfaces: [&Surface; 2],
     ends: &MitreEnds,
     straight: bool,
-) -> Result<Option<(Curve, [Curve; 2], Station, Station)>> {
+) -> Result<Option<Mitre>> {
     let &MitreEnds {
         at_x,
         at_s,

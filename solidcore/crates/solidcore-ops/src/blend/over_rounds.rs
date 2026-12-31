@@ -73,11 +73,13 @@ pub(super) fn round_over_rounds(
         (contract, judge),
         |k, b, picked| plan(k, b, picked, radius),
         taken,
-        |corner, k, b| corner.holds_only_its_corner(k, b),
+        OverRounds::holds_only_its_corner,
     )
 }
 
 #[cfg(test)]
+// the expected volumes are worked out here by hand
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::blend::{blend, Blend, Corners};

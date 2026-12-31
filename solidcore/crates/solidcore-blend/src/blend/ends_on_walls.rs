@@ -201,7 +201,7 @@ fn between_feet(
     let ([low, near], [far, high]) = (first.span, last.span);
     // (a plain end is the executives' to settle, and so is a foot of one wall)
     let turns = |f: &Foot| f.stands && f.edges.len() > 1;
-    if !(turns(&first) || turns(&last)) || !(near + zone < far) {
+    if !(turns(&first) || turns(&last)) || near + zone >= far {
         return Ok(None);
     }
     let (Some(there), Some(back)) = (
@@ -220,7 +220,7 @@ fn between_feet(
     outline.extend(back);
     outline.push(line(w.start, w.start + out));
     let mut section = *section;
-    section.origin = section.origin + w.along * (low - past);
+    section.origin += w.along * (low - past);
     Ok(Some(EndsOnWalls {
         section,
         along: w.along,

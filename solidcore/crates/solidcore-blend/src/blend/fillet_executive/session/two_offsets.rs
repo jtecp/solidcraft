@@ -618,7 +618,7 @@ fn chain_takes_curved(
     }
     let [(l0, h0), (l1, h1)] = [(low[0], high[0]), (low[1], high[1])];
     (h0 - l0 <= tol && h1 - l1 <= tol && l0.is_finite() && l1.is_finite())
-        .then(|| [0.5 * (l0 + h0), 0.5 * (l1 + h1)])
+        .then_some([0.5 * (l0 + h0), 0.5 * (l1 + h1)])
 }
 
 /// Whether edge use `u` bounds a face on a plane.
@@ -3441,10 +3441,10 @@ mod tests {
     /// first. An edge that keeps its straight section keeps the whole chain straight.
     #[test]
     fn a_chain_s_offsets_on_curves_are_one_decision_for_all_its_edges() {
-        use super::ChainMember::{Straight, Varies};
+        use super::ChainMember::{Curved, Straight, Varies};
         // 2^-16, exactly
         let step = 1.0 / 65536.0;
-        let r = |x: f64| super::ChainMember::Curved([x, x + 1.0]);
+        let r = |x: f64| Curved([x, x + 1.0]);
         let three = [r(1.0), r(1.0 + step), r(1.0 + 2.0 * step)];
         for turn in 0..3 {
             let mut order = three;

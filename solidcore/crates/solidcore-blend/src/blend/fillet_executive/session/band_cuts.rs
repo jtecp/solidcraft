@@ -3482,7 +3482,6 @@ mod tests {
     /// defect, for both entries.
     #[test]
     fn a_solver_edge_use_without_an_edge_is_the_callers_input() {
-        use crate::blend::fillet_executive::session::tangent_rollover::point_on_face;
         use crate::blend::fillet_executive::session::SolverObject;
         use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId};
         use crate::blend::fillet_standard_solver::p1::constant_radius_from_edgeuse;

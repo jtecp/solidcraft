@@ -4,7 +4,7 @@
 //! the walls); this sweeps both and takes their common part off the part.
 
 use solidcore::blend::ends_on_walls::{plan, EndsOnWalls};
-use solidcore::blend::run_out::{same_volume, RunOutKind, SectionPiece};
+use solidcore::blend::run_out::{all_apart, RunOutKind, SectionPiece};
 use solidcore::query::face::p1::point_on_face;
 
 use super::round_into_wall::{a3, curve, swept};
@@ -161,14 +161,14 @@ pub(super) fn in_turns_onto_walls(
         return Ok(None);
     };
     let whole = body.volume(VOLUME_ACCURACY)?;
-    let mut apart = whole;
+    let mut alone = Vec::with_capacity(sequence.len());
     for turn in sequence {
         let Some((one, ..)) = in_turns(body, turned, &[turn])? else {
             return Ok(None);
         };
-        apart -= whole - one.volume(VOLUME_ACCURACY)?;
+        alone.push(one.volume(VOLUME_ACCURACY)?);
     }
-    if !same_volume(out.volume(VOLUME_ACCURACY)?, apart) {
+    if !all_apart(whole, &alone, out.volume(VOLUME_ACCURACY)?) {
         return Ok(None);
     }
     if !body.take_from_unchanged(&out, seen) {
@@ -181,6 +181,8 @@ pub(super) fn in_turns_onto_walls(
 const VOLUME_ACCURACY: f64 = 1e-12;
 
 #[cfg(test)]
+// the expected volumes are worked out here by hand
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::blend::{blend, Corners};
