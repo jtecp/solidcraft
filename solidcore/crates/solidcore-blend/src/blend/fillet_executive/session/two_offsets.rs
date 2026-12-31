@@ -859,10 +859,13 @@ fn note_narrow_rim(
 
 /// Whether the offsets of a chain's edges between planes, which hold `size` at their wedge
 /// `anchor`, leave a setback less than [`NARROW_RIM`] of the one asked, or as much past it, on
-/// one of the chain's other edges: a round run up a corner of leaning walls has its own wedge
-/// from its ends to its middle. Then every station of those edges holds the size with offsets of
-/// its own. False where a station has none, both positive (a tangent end, or unequal setbacks
-/// that fold, #31223): the chain keeps its one offset there. Two distances only.
+/// the chain's edge `id`, which runs from one of those edges, `straight`, to another: a round run
+/// up a corner of leaning walls has its own wedge from its ends to its middle. Then every station
+/// of that edge holds the size with offsets of its own. Its sections at its two ends are its
+/// neighbours'; an edge with any other neighbour keeps the one offset, as its sections beside
+/// that one would not be (#34345). So does one with a station that has no two positive offsets
+/// (a tangent end, or unequal setbacks that fold, #31223). `middle` is the edge's wedge at its
+/// middle. Two distances only.
 ///
 /// # Errors
 ///
@@ -870,9 +873,9 @@ fn note_narrow_rim(
 fn one_offset_strays(
     k: &Kernel,
     b: &mut crate::Brep,
-    edges: &[EdgeId],
-    others: &[usize],
-    wedges: &[f64],
+    id: EdgeId,
+    straight: &[EdgeId],
+    middle: Option<f64>,
     size: ChamferSize,
     anchor: f64,
 ) -> Result<bool> {
@@ -882,24 +885,31 @@ fn one_offset_strays(
     let Ok(offsets) = ChamferDefinition::new(size, anchor).and_then(|c| c.offsets()) else {
         return Ok(false);
     };
-    let mut strays = false;
-    for &other in others {
-        let id = edges
-            .get(other)
-            .copied()
-            .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
-        for w in wedge_samples(k, b, id, size, wedges.get(other).copied())? {
-            match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
-                Ok([r1, r2]) if r1 > 0.0 && r2 > 0.0 && !faces_tangent(w) => {}
-                _ => return Ok(false),
-            }
-            // where the offsets leave no setback at all they are the furthest from the size
-            let left = ChamferDefinition::of_offsets(offsets, w).map_or([0.0; 2], |c| c.setbacks());
-            strays |= left
-                .into_iter()
-                .zip(asked)
-                .any(|(d, a)| d < NARROW_RIM * a || a < NARROW_RIM * d);
+    let (Some(start), Some(end)) = edge::start_end_vertices(b, id)? else {
+        return Ok(false);
+    };
+    let mut held = [false; 2];
+    for &other in straight {
+        let (from, to) = edge::start_end_vertices(b, other)?;
+        for (at, v) in held.iter_mut().zip([start, end]) {
+            *at |= from == Some(v) || to == Some(v);
         }
+    }
+    if held != [true; 2] {
+        return Ok(false);
+    }
+    let mut strays = false;
+    for w in wedge_samples(k, b, id, size, middle)? {
+        match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
+            Ok([r1, r2]) if r1 > 0.0 && r2 > 0.0 && !faces_tangent(w) => {}
+            _ => return Ok(false),
+        }
+        // where the offsets leave no setback at all they are the furthest from the size
+        let left = ChamferDefinition::of_offsets(offsets, w).map_or([0.0; 2], |c| c.setbacks());
+        strays |= left
+            .into_iter()
+            .zip(asked)
+            .any(|(d, a)| d < NARROW_RIM * a || a < NARROW_RIM * d);
     }
     Ok(strays)
 }
@@ -2495,25 +2505,30 @@ impl FilletSession<'_> {
                 }
             }
             // A chain whose edges between planes agree keeps their one offset, unless that
-            // leaves another size on the edges between them (a rounded corner of leaning
-            // walls): those are held at every station, as between planes that differ. They meet
-            // the planar edges at their wedge, so with their offsets. Counted as the chains
-            // below are: a blend that fails with it held is tried once more on the one offset.
+            // leaves another size on an edge from one of them to the next (a rounded corner of
+            // leaning walls): that one is held at every station, as between planes that differ.
+            // Counted as the chains below are: a blend that fails with it held is tried once
+            // more on the one offset.
             if !conic
                 && equal_chamfer
                 && !varying_chain
                 && !planes(&index)
-                && on_chain.iter().any(planes)
                 && !super::open_chains_one_offset()
             {
-                let others: Vec<usize> = on_chain.iter().copied().filter(|i| !planes(i)).collect();
-                if one_offset_strays(k, target, edges, &others, &wedges, size, wedge)? {
+                let straight: Vec<EdgeId> = on_chain
+                    .iter()
+                    .filter(|&i| planes(i))
+                    .filter_map(|&i| edges.get(i).copied())
+                    .collect();
+                let id = edges
+                    .get(index)
+                    .copied()
+                    .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                let own = wedges.get(index).copied();
+                if one_offset_strays(k, target, id, &straight, own, size, wedge)? {
                     super::note_open_chain_stationwise();
                     varying_chain = true;
-                    wedge = wedges
-                        .get(index)
-                        .copied()
-                        .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                    wedge = own.ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
                 }
             }
             // An open chain or a single edge (or a chain anchored by a planar edge) keeps one
