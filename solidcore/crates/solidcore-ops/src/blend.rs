@@ -150,6 +150,7 @@ mod exact_round;
 mod fill_past_flat;
 mod fill_to_mitre;
 mod flared_mouths;
+mod over_rounds;
 mod past_opening;
 mod past_voids;
 mod resize;
@@ -8039,6 +8040,48 @@ fn blend_routes(
                 && (kind != Blend::Chamfer || options.chamfer_corner == ChamferCorner::Mitre)
                 && setbacks.is_empty() =>
         {
+            // (not upstream) an upright edge's round that runs on over smaller rounds no blend
+            // made ([`over_rounds`])
+            if let (Blend::Round, InTurn::No, Corners::Filled, [radius, others @ ..]) =
+                (kind, in_turn, corners, each.as_slice())
+            {
+                if edge_turns.is_empty()
+                    && !any_swept(turn, edge_turns)
+                    && others.iter().all(|r| r == radius)
+                {
+                    let note = crate::session::note();
+                    let failed = crate::session::failed_so_far();
+                    match crate::attempts::run_opt("ops.blend.over_rounds", || {
+                        over_rounds::round_over_rounds(
+                            body,
+                            order,
+                            edges,
+                            *radius,
+                            options.contract,
+                            options.judge,
+                        )
+                    }) {
+                        Ok(Some(made)) => {
+                            return Ok(Blended {
+                                dropped: vec![false; edges.len()],
+                                holes: Vec::new(),
+                                made,
+                            });
+                        }
+                        Err(
+                            e @ (Error::Cancelled
+                            | Error::OutOfFuel { .. }
+                            | Error::ChangedMeanwhile),
+                        ) => {
+                            return Err(e);
+                        }
+                        Ok(None) | Err(_) => {
+                            crate::session::note_back(note);
+                            crate::session::failure_back(failed);
+                        }
+                    }
+                }
+            }
             // a run-out that cannot be built (`body` untouched) leaves the kernel's refusal,
             // which says what to change, the answer
             match crate::attempts::run_opt("ops.blend.running_out", || {
