@@ -7140,10 +7140,12 @@ fn cutting_revolved_band_with_debossed_pocket_chamfer_meeting_rim() {
         assert_eq!(band.shell_count(), 1, "chamfer={chamfer}");
 
         let m = solidcraft_kernel::measure(band).unwrap();
-        assert!((11..=12).contains(&m.merged.faces), "chamfer={chamfer} unexpected face count: {:?}", m.merged);
+        // The slot's wall is as high as the chamfer goes up it, so nothing of the wall is left: the
+        // outer face, the slot's floor and the chamfer's four faces.
+        assert_eq!(m.merged.faces, 6, "chamfer={chamfer} unexpected face count: {:?}", m.merged);
         // Planar frustum of the chamfered 2 mm × 1 mm rounded slot (depth = chamfer = 0.2 mm):
         // ∫_0^0.2 (2*(0.6 + 2s) + π*(0.3 + s)²) ds = 0.32 + π*(0.5³ - 0.3³)/3 ≈ 0.4226 mm³,
-        // slightly reduced by cylindrical curvature at R = 22 mm (≈ 0.4219 mm³).
+        // slightly reduced by cylindrical curvature at R = 22 mm (≈ 0.420 mm³).
         assert!(m.volume > 0.42 && m.volume < 0.425, "chamfer={chamfer} unexpected Band volume: {}", m.volume);
         assert!(m.centroid.x.abs() < 1e-6, "chamfer={chamfer} Band centroid not symmetric in X: {:?}", m.centroid);
         assert!((m.centroid.z - 7.0).abs() < 1e-6, "chamfer={chamfer} Band centroid not centered at z = 7: {:?}", m.centroid);
