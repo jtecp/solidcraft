@@ -744,10 +744,11 @@ fn check_emboss_positions(s: &Session, sketch: u64, body: &solidcraft_doc::Model
 /// [`solidcraft_geom::TANGENT_CHAIN`], as a tangent chain of faces is shown.
 ///
 /// [`RingPick::Keep`] keeps the pick as it is: the text lies on the picked face, or on a face off
-/// its ring, or on none; the picked face is flat and square to the sketch's normal (the text is
-/// projected onto it, as before); the body is a mesh. A round the text lies on that refuses it
-/// keeps the pick too, so the Emboss is built, or refused, as it was before; only the reason the
-/// round gave comes back ([`RingPick::Refused`]), for a refusal on the picked face to say.
+/// its ring, or on none; the picked face is flat, square to the sketch's normal and off the
+/// sketch's plane (the text is projected onto it, as before); the body is a mesh. With the sketch
+/// on the picked flat face, text that runs on over the round beside it follows that round. A
+/// round the text lies on that refuses it keeps the pick too, so the Emboss is built, or refused,
+/// as it was before; only the reason the round gave comes back ([`RingPick::Refused`]), for a refusal on the picked face to say.
 #[allow(clippy::too_many_arguments)]
 fn ring_face_under_text(
     s: &Session,
@@ -766,9 +767,13 @@ fn ring_face_under_text(
     }
     let world = s.world_state()?;
     let plane = world.sketch(sketch).ok_or_else(|| bad(cmd, "the profile sketch is not displayed"))?.plane;
-    if matches!(body.face_square_level(picked, plane.normal(), plane.origin), Ok(Some(_))) {
-        return Ok(RingPick::Keep);
-    }
+    // A flat pick square to the sketch's normal takes the text projected onto it. Only where the
+    // sketch lies on that face can text run on from it over the round beside it.
+    let on_picked = match body.face_square_level(picked, plane.normal(), plane.origin) {
+        Ok(Some(level)) if level.level.abs() > level.tolerance => return Ok(RingPick::Keep),
+        Ok(Some(_)) => true,
+        _ => false,
+    };
     let original = s.model.state();
     let ss = original.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
     let regions = placement.place(s, solidcraft_doc::select_profiles(ss, profiles).map_err(|e| bad(cmd, e.to_string()))?)?;
@@ -777,6 +782,7 @@ fn ring_face_under_text(
         Some(found) => Some(found),
         None => match solidcraft_feature_plastic::emboss::infer_cylinder_emboss(body, &plane, &regions, if deboss { -d } else { d }) {
             Ok(found) => found,
+            Err(_) if on_picked => return Ok(RingPick::Keep),
             Err(why) => return Ok(RingPick::Refused(why.to_string())),
         },
     };

@@ -521,10 +521,13 @@ mod tests {
         for k in keys {
             assert_eq!(properties[k], format!("{k} text"), "{k}");
         }
-        // The design also takes material and finish now (#20114): they read as absent until set, so the
-        // seven keys it took before are all that hold text, and each still reads back.
-        assert_eq!(properties.as_object().map(Map::len), Some(keys.len() + 2), "{properties}");
-        assert_eq!((&properties["material"], &properties["finish"]), (&Value::Null, &Value::Null));
+        // The design also takes material and finish now (#20114), and the parameter that counts its
+        // saves: they read as absent until set, so the seven keys it took before are all that hold
+        // text, and each still reads back.
+        assert_eq!(properties.as_object().map(Map::len), Some(keys.len() + 3), "{properties}");
+        for k in ["material", "finish", "save_counter"] {
+            assert_eq!(properties[k], Value::Null, "{k}");
+        }
         let refused = s.execute("document.metadata.set", &json!({"key": "colour", "value": "red"})).unwrap_err().to_string();
         assert!(refused.contains("`colour` is not a design property: SolidCraft's are project, part_number,"), "{refused}");
     }
