@@ -55,6 +55,8 @@ pub(super) struct Chain<'a> {
     flats: Vec<Flat>,
     seams: Vec<f64>,
     zones: Vec<Zone>,
+    /// Whether the wall is an outside one; its material is then on the axis's side.
+    outside: bool,
     rr: f64,
     depth: f64,
 }
@@ -64,10 +66,12 @@ pub(super) struct Chain<'a> {
 pub(super) struct Rebuilt {
     pub removed: Vec<usize>,
     pub faces: Vec<(AFace, FaceProv)>,
+    /// Each profile's solid, raised or sunk.
+    pub solids: Vec<Body>,
 }
 
 impl<'a> Chain<'a> {
-    pub(super) fn new(wall: &'a Wrap, mut flats: Vec<Flat>, rr: f64, depth: f64) -> Chain<'a> {
+    pub(super) fn new(wall: &'a Wrap, mut flats: Vec<Flat>, outside: bool, rr: f64, depth: f64) -> Chain<'a> {
         flats.sort_by(|a, b| a.x.total_cmp(&b.x));
         let seams = flats.iter().map(|f| f.x).collect();
         let zones = (0..=flats.len())
@@ -81,7 +85,7 @@ impl<'a> Chain<'a> {
                 }
             })
             .collect();
-        Chain { wall, flats, seams, zones, rr, depth }
+        Chain { wall, flats, seams, zones, outside, rr, depth }
     }
 
     fn flat(&self, k: usize) -> Result<&Flat> {
@@ -91,7 +95,7 @@ impl<'a> Chain<'a> {
     /// The point at wall coordinates `p` in zone `zone`, `lift` out of the wall.
     fn point(&self, zone: Zone, p: Vec2, lift: f64) -> Result<Vec3> {
         Ok(match zone {
-            Zone::Wall => self.wall.at(p, self.wall.r + lift),
+            Zone::Wall => self.wall.at(p, if self.outside { self.wall.r + lift } else { self.wall.r - lift }),
             Zone::Flat(k) => {
                 let f = self.flat(k)?;
                 f.foot + f.dir * (f.side * (p.x - f.x)) + self.wall.axis * p.y + f.normal * lift
@@ -317,7 +321,7 @@ impl<'a> Chain<'a> {
                             } else {
                                 (None, None)
                             };
-                            AFace { surface: wall.cylinder(self.rr), nurbs, natural_out: true, loops, shell, domain }
+                            AFace { surface: wall.cylinder(self.rr), nurbs, natural_out: self.outside, loops, shell, domain }
                         }
                         Zone::Flat(k) => {
                             let p = self.plane(*k, self.depth)?;
@@ -340,6 +344,7 @@ impl<'a> Chain<'a> {
             caps_of.push(caps);
         }
         // Each profile's solid must not meet the rest of the body.
+        let mut solids = Vec::with_capacity(cuts.len());
         for (ri, loops) in cuts.iter().enumerate() {
             let pieces = built.get(ri).ok_or_else(|| fail("pieces"))?;
             let mut a = asm.clone();
@@ -378,6 +383,7 @@ impl<'a> Chain<'a> {
             if !solid.validity().is_empty() || meets(body, &solid, raised)? {
                 return Err(refusal(raised));
             }
+            solids.push(solid);
         }
         // The faces left: each zone's face less the footprints, split at the seams around them.
         let mut base_chords: HashMap<(usize, usize), u32> = HashMap::new();
@@ -420,7 +426,7 @@ impl<'a> Chain<'a> {
         let mut removed = vec![fi];
         removed.extend(self.flats.iter().map(|f| f.face));
         kept.extend(added);
-        Ok(Rebuilt { removed, faces: kept })
+        Ok(Rebuilt { removed, faces: kept, solids })
     }
 
     fn zone(&self, z: usize) -> Result<Zone> {

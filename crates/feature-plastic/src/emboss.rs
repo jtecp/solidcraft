@@ -582,7 +582,7 @@ fn apply_pieces(body: &Body, pieces: Vec<Body>, depth: f64) -> Result<Body> {
 /// complete cylinder or sleeve, across its seam as well (the body is turned about its axis to
 /// clear it).
 pub fn emboss_cylinder(body: &Body, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
-    emboss_impl(body, None, plane, regions, depth, false).and_then(EmbossOutcome::body)
+    emboss_or_between_rounds(body, None, plane, regions, depth)
 }
 
 /// As [`emboss_cylinder`], requiring the saved selected point to identify that wall.
@@ -590,12 +590,89 @@ pub fn emboss_cylinder_at(body: &Body, at: Vec3, plane: &Plane, regions: &[Regio
     if !at.is_finite() || at.len() > 1e9 {
         return Err(fail("invalid selected face point"));
     }
-    emboss_impl(body, Some(at), plane, regions, depth, false).and_then(EmbossOutcome::body)
+    emboss_or_between_rounds(body, Some(at), plane, regions, depth)
+}
+
+/// The wrap onto one wall, or, where that refuses, over both rounds beside the plane the sketch
+/// lies on ([`between_rounds`]). The one wall's refusal stands where there are not two.
+fn emboss_or_between_rounds(body: &Body, at: Option<Vec3>, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
+    match emboss_impl(body, at, plane, regions, depth, false, None).and_then(EmbossOutcome::body) {
+        Ok(done) => Ok(done),
+        Err(why) => match between_rounds(body, at, plane, regions, depth) {
+            Ok(Some((done, _))) => Ok(done),
+            _ => Err(why),
+        },
+    }
+}
+
+/// An emboss from a sketch on a plane that a round carries on tangentially at both ends, with
+/// profiles running over the one and over the other: each profile is wrapped with the round it
+/// reaches, and all their solids are applied to the body at once. With it, a point on one of the
+/// rounds, for a feature to keep as its pick. `None` where there are not two such rounds, where
+/// `at` is on neither, or where one profile reaches both.
+fn between_rounds(body: &Body, at: Option<Vec3>, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Option<(Body, (usize, Vec3))>> {
+    if body.is_mesh() || !depth.is_finite() || depth == 0.0 {
+        return Ok(None);
+    }
+    let tol = (body.size() * 1e-8).max(1e-8);
+    let mut rounds = Vec::new();
+    for face in 0..brep_face_count(body)?.min(50_000) {
+        let Some(Surf::Cylinder { o, a, r, convex }) = face_surf(body, face) else { continue };
+        let Some((radial, tangent)) = wall_frame(plane.normal(), plane.origin - o, a, r, convex, tol) else { continue };
+        let Some(span) = wall_angles(body, face, o, a, radial, tangent) else { continue };
+        let axes = flat::Axes { o, axis: a, radial, tangent, r };
+        if (span.0 >= -tol / r || span.1 <= tol / r)
+            && let Some(flat) = flat_beside(body, face, &axes, convex, span, plane, regions, tol)?
+        {
+            rounds.push((flat, face, axes, span));
+        }
+    }
+    let [(flat, first, axes, span), (other_flat, second, others, other_span)] = rounds.as_slice() else { return Ok(None) };
+    if flat != other_flat {
+        return Ok(None);
+    }
+    let reaches = |region: &Region2, axes: &flat::Axes, span: &(f64, f64)| {
+        profile_interval_overlaps(plane, std::slice::from_ref(region), axes.o, axes.tangent, span.0 * axes.r + tol, span.1 * axes.r - tol)
+    };
+    // The profiles on the plane alone go with the first round.
+    let (mut near, mut far) = (Vec::new(), Vec::new());
+    for region in regions {
+        match (reaches(region, axes, span)?, reaches(region, others, other_span)?) {
+            (true, true) => return Ok(None),
+            (false, true) => far.push(region.clone()),
+            _ => near.push(region.clone()),
+        }
+    }
+    let Some((lo, hi)) = face_axial_bounds(body, *first, axes.o, axes.axis)? else { return Ok(None) };
+    let (s, c) = (0.5 * (span.0 + span.1)).det_sin_cos();
+    let middle = axes.o + axes.axis * (0.5 * (lo + hi)) + (axes.radial * c + axes.tangent * s) * axes.r;
+    if let Some(at) = at {
+        let on = |face: usize| -> Result<bool> {
+            Ok(solidcraft_kernel::point_closest(at, body, solidcraft_kernel::Members::Faces(&[face]))?.is_some_and(|hit| hit.distance <= tol * 10.0))
+        };
+        if !on(*first)? && !on(*second)? {
+            return Ok(None);
+        }
+    }
+    let mut solids = Vec::with_capacity(regions.len());
+    for (wall, group) in [(*first, near), (*second, far)] {
+        match emboss_impl(body, None, plane, &group, depth, false, Some(wall))? {
+            EmbossOutcome::Solids(made) => solids.extend(made),
+            _ => return Err(fail("unexpected construction result")),
+        }
+    }
+    let result = guard("emboss", || apply_pieces(body, solids, depth))?;
+    if !result.validity().is_empty() {
+        return Err(fail("the embossed body is not a closed manifold"));
+    }
+    Ok(Some((result, (*first, middle))))
 }
 
 #[allow(clippy::large_enum_variant)] // Body holds a whole body; an emboss returns one once per build
 enum EmbossOutcome {
     Body(Body),
+    /// Each profile's solid, raised or sunk, for a wrap onto a given wall.
+    Solids(Vec<Body>),
     Anchor(usize, Vec3),
     NoMatch,
 }
@@ -603,7 +680,7 @@ impl EmbossOutcome {
     fn body(self) -> Result<Body> {
         match self {
             Self::Body(body) => Ok(body),
-            Self::Anchor(..) | Self::NoMatch => Err(fail("unexpected qualification result")),
+            Self::Solids(_) | Self::Anchor(..) | Self::NoMatch => Err(fail("unexpected qualification result")),
         }
     }
 }
@@ -643,8 +720,7 @@ pub fn infer_cylinder_emboss(body: &Body, plane: &Plane, regions: &[Region2], de
                     if let Some((lo, hi)) = wall_angles(body, face, o, a, radial, wrap_x) {
                         if lo >= -tol / r || hi <= tol / r {
                             let axes = flat::Axes { o, axis: a, radial, tangent: wrap_x, r };
-                            at_seam |=
-                                convex && radial.dot(plane.normal()) > 0.0 && on_flat_beside(body, face, &axes, (lo, hi), plane, regions, tol)?;
+                            at_seam |= flat_beside(body, face, &axes, convex, (lo, hi), plane, regions, tol)?.is_some();
                             continue;
                         }
                         if !profile_interval_overlaps(plane, regions, o, wrap_x, lo * r, hi * r)? {
@@ -665,43 +741,60 @@ pub fn infer_cylinder_emboss(body: &Body, plane: &Plane, regions: &[Region2], de
         if !tangent {
             // Profiles on a plane that run on over the round beside it. Before, only an emboss
             // straight off the sketch was made of them, so what the wrap refuses stays that.
-            let found = match at_seam.then(|| emboss_impl(body, None, plane, regions, depth, true)) {
-                Some(Ok(EmbossOutcome::Anchor(index, at))) => Some((index, at)),
-                _ => None,
-            };
-            return Ok(found.filter(|(_, at)| emboss_impl(body, Some(*at), plane, regions, depth, false).is_ok()));
+            if !at_seam {
+                return Ok(None);
+            }
+            if let Ok(EmbossOutcome::Anchor(index, at)) = emboss_impl(body, None, plane, regions, depth, true, None)
+                && emboss_impl(body, Some(at), plane, regions, depth, false, None).is_ok()
+            {
+                return Ok(Some((index, at)));
+            }
+            return Ok(between_rounds(body, None, plane, regions, depth).ok().flatten().map(|(_, pick)| pick));
         }
-        match emboss_impl(body, None, plane, regions, depth, true)? {
+        match emboss_impl(body, None, plane, regions, depth, true, None)? {
             EmbossOutcome::Anchor(index, at) => Ok(Some((index, at))),
             EmbossOutcome::NoMatch => Ok(None),
-            EmbossOutcome::Body(_) => Err(fail("unexpected construction result")),
+            EmbossOutcome::Body(_) | EmbossOutcome::Solids(_) => Err(fail("unexpected construction result")),
         }
     })
 }
 
-/// Whether the sketch lies on a plane that carries wall face `face` on tangentially past one of its
-/// lines along the axis, and the profiles reach over that line: some lie on the wall and some on
-/// the plane. `axes.radial` runs to the line the sketch is tangent to the wall in, `span` is the
-/// wall's angles from it, one of them zero.
-fn on_flat_beside(body: &Body, face: usize, axes: &flat::Axes, span: (f64, f64), plane: &Plane, regions: &[Region2], tol: f64) -> Result<bool> {
+/// The plane face the sketch lies on that carries wall face `face` on tangentially past one of its
+/// lines along the axis, where the profiles reach over that line: some lie on the wall and some on
+/// the plane. The wall is an `outside` one or in a bore. `axes.radial` runs to the line the sketch
+/// is tangent to the wall in, `span` is the wall's angles from it, one of them zero.
+fn flat_beside(
+    body: &Body,
+    face: usize,
+    axes: &flat::Axes,
+    outside: bool,
+    span: (f64, f64),
+    plane: &Plane,
+    regions: &[Region2],
+    tol: f64,
+) -> Result<Option<usize>> {
     let r = axes.r;
+    // The sketch faces out of the material, as the wall does.
+    if (axes.radial.dot(plane.normal()) > 0.0) != outside {
+        return Ok(None);
+    }
     if !rectangular_wall(body, face, axes.axis)
         || !profile_interval_overlaps(plane, regions, axes.o, axes.tangent, span.0 * r + tol, span.1 * r - tol)?
     {
-        return Ok(false);
+        return Ok(None);
     }
-    let Some(heights) = face_axial_bounds(body, face, axes.o, axes.axis)? else { return Ok(false) };
+    let Some(heights) = face_axial_bounds(body, face, axes.o, axes.axis)? else { return Ok(None) };
     let surfaces: Vec<Option<Surf>> = (0..brep_face_count(body)?).map(|f| face_surf(body, f)).collect();
-    for f in flat::tangent_flats(body, &surfaces, face, axes, span, heights, tol) {
+    for f in flat::tangent_flats(body, &surfaces, face, axes, outside, span, heights, tol) {
         if f.x.abs() > tol * 10.0 {
             continue;
         }
         let (lo, hi) = if f.side > 0.0 { (tol, f.width) } else { (-f.width, -tol) };
         if profile_interval_overlaps(plane, regions, axes.o, axes.tangent, lo, hi)? {
-            return Ok(true);
+            return Ok(Some(f.face));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Whether a body contains an analytic cylindrical wall, outside or a bore. This bounded
@@ -719,7 +812,17 @@ pub fn has_cylinder_emboss_wall(body: &Body) -> Result<bool> {
     })
 }
 
-fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Region2], depth: f64, qualify: bool) -> Result<EmbossOutcome> {
+/// The wrap onto the one wall the sketch is tangent to. `only` names that wall, as
+/// [`between_rounds`] has found it, and asks for the profiles' solids in place of the body.
+fn emboss_impl(
+    body: &Body,
+    anchor: Option<Vec3>,
+    plane: &Plane,
+    regions: &[Region2],
+    depth: f64,
+    qualify: bool,
+    only: Option<usize>,
+) -> Result<EmbossOutcome> {
     body.require_brep("cylinder emboss")?;
     if !depth.is_finite() || depth.abs() < 1e-6 || depth.abs() > 1e6 || regions.is_empty() || regions.len() > 4096 {
         return Err(fail("needs finite nonzero depth and 1..4096 profiles"));
@@ -746,6 +849,9 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         let mut unread: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
         for (fi, s) in surfaces.iter().enumerate() {
             let Some(Surf::Cylinder { o, a, r, convex }) = *s else { continue };
+            if only.is_some_and(|wall| wall != fi) {
+                continue;
+            }
             let Some((radial, tangent)) = wall_frame(plane.normal(), plane.origin - o, a, r, convex, tol) else {
                 continue;
             };
@@ -793,7 +899,8 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             // the wall on there, with profiles on both.
             if !outlines.contains_key(&fi)
                 && (alo >= -tol / r || ahi <= tol / r)
-                && !(convex && on_flat_beside(body, fi, &flat::Axes { o, axis: a, radial, tangent, r }, (alo, ahi), plane, regions, tol)?)
+                && only.is_none()
+                && flat_beside(body, fi, &flat::Axes { o, axis: a, radial, tangent, r }, convex, (alo, ahi), plane, regions, tol)?.is_none()
             {
                 continue;
             }
@@ -886,8 +993,10 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 let (xlo, xhi) = (alo * r + tol * 100.0, ahi * r - tol * 100.0);
                 segs.iter().all(|s| clear_within(*s, Vec2::new(xlo, f64::NEG_INFINITY), Vec2::new(xhi, f64::INFINITY), tol, &mut 256))
             });
-        let flats = if whole.is_none() && outside && outline.is_none() && !on_wall_alone {
-            flat::tangent_flats(body, &surfaces, fi, &flat::Axes { o, axis, radial, tangent, r }, (alo, ahi), (lo, hi), tol)
+        // In a bore only for a sketch on the plane itself, where nothing was wrapped before.
+        let at_seam = alo >= -tol / r || ahi <= tol / r;
+        let flats = if whole.is_none() && (outside || at_seam) && outline.is_none() && !on_wall_alone {
+            flat::tangent_flats(body, &surfaces, fi, &flat::Axes { o, axis, radial, tangent, r }, outside, (alo, ahi), (lo, hi), tol)
         } else {
             Vec::new()
         };
@@ -1214,7 +1323,10 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             spans: std::cell::Cell::new(MAX_TOTAL_SPANS),
         };
         if !reached.is_empty() {
-            let rebuilt = chain::Chain::new(&wall, reached, rr, depth).build(&mut asm, &selected, fi, &numbered, body, touch)?;
+            let rebuilt = chain::Chain::new(&wall, reached, outside, rr, depth).build(&mut asm, &selected, fi, &numbered, body, touch)?;
+            if only.is_some() {
+                return Ok(EmbossOutcome::Solids(rebuilt.solids));
+            }
             let mut history: Vec<_> = (0..rec.faces.len())
                 .filter(|i| !rebuilt.removed.contains(i))
                 .map(|i| solidcraft_kernel::api::history::from_face(0, i, Change::Kept))
@@ -1304,6 +1416,9 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 }
                 cavities.push(cavity);
             }
+            if only.is_some() {
+                return Ok(EmbossOutcome::Solids(cavities));
+            }
             let result = apply_pieces(body, cavities, depth)?;
             if !result.validity().is_empty() {
                 return Err(fail("the embossed body is not a closed manifold"));
@@ -1312,13 +1427,18 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         }
         // The sector over every profile met the body: each profile's own solid, exactly as raised
         // or sunk, must not (so text either side of a post, clear of it, is kept).
-        if broad {
+        if broad || only.is_some() {
+            let mut solids = Vec::with_capacity(swept_pieces.len());
             for (footprint, range) in swept_pieces {
                 let faces = added.get(range).ok_or_else(|| fail("profile faces"))?;
                 let solid = swept(&asm, &selected, footprint, faces, raised).map_err(|_| refusal(raised))?;
-                if meets(body, &solid, raised)? {
+                if broad && meets(body, &solid, raised)? {
                     return Err(refusal(raised));
                 }
+                solids.push(solid);
+            }
+            if only.is_some() {
+                return Ok(EmbossOutcome::Solids(solids));
             }
         }
         // An island inside a profile hole cuts that hole's original-radius patch,
@@ -3635,6 +3755,64 @@ mod tests {
                 for region in [across(-1., -4.), across(6., 1.)] {
                     assert!(infer_cylinder_emboss(&body, sketch, &[region], depth).unwrap().is_none());
                 }
+            }
+        }
+    }
+
+    /// A side with a round at each end, the second one turning away from the material or into it
+    /// (a fillet at the foot of a step), the sketch on the side: each profile follows the round it
+    /// reaches, over both rounds or over the second alone. A profile's part on a round takes its
+    /// area times `|rr² - r²| / 2r`, `rr` the round's radius at the depth.
+    #[test]
+    fn a_sketch_on_a_side_between_two_rounds_wraps_over_both() {
+        // 20 tall; the side y = -10 from x = -14 to 16, a round of radius 6 before it and one of
+        // radius 4 after it.
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+        let away = vec![
+            Seg2::Arc { center: Vec2::new(16., -6.), radius: 4., start: -quarter, sweep: quarter },
+            line([20., -6.], [20., 10.]),
+            line([20., 10.], [-20., 10.]),
+        ];
+        let into = vec![
+            Seg2::Arc { center: Vec2::new(16., -14.), radius: 4., start: quarter, sweep: -quarter },
+            line([20., -14.], [20., -20.]),
+            line([20., -20.], [30., -20.]),
+            line([30., -20.], [30., 10.]),
+            line([30., 10.], [-20., 10.]),
+        ];
+        let sketch = Plane::new(Vec3::new(0., -10., 10.), Vec3::X, Vec3::Z).unwrap();
+        let rect = |x0: f64, x1: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x0, -3.), Vec2::new(x1, -3.), Vec2::new(x1, 3.), Vec2::new(x0, 3.)]),
+            holes: vec![],
+        };
+        for (second, turn) in [(away, 1.), (into, -1.)] {
+            let mut segs = vec![line([-14., -10.], [16., -10.])];
+            segs.extend(second);
+            segs.push(line([-20., 10.], [-20., -4.]));
+            segs.push(Seg2::Arc { center: Vec2::new(-14., -4.), radius: 6., start: std::f64::consts::PI, sweep: quarter });
+            let outline = Region2 { outer: Loop2 { segs }, holes: vec![] };
+            let body = solidcraft_kernel::extrude(&Plane::XY, &[outline], 0., 20.).unwrap().remove(0);
+            let before = volume(&body);
+            for depth in [0.5_f64, -0.5] {
+                let ring = |r: f64, turn: f64| {
+                    let rr = r + turn * depth;
+                    depth.signum() * (rr * rr - r * r).abs() / (2. * r)
+                };
+                // 2 + 3 mm of the round of radius 6, 3 mm of the one of radius 4 and 1 + 4 + 2 mm
+                // of the side; then the last two profiles alone.
+                let both = vec![rect(-21., -19.), rect(-17., -13.), rect(-2., 2.), rect(14., 19.)];
+                let one = vec![rect(-2., 2.), rect(14., 19.)];
+                let far = 3. * ring(4., turn);
+                for (regions, want) in [(both, 6. * (5. * ring(6., 1.) + far + 7. * depth)), (one, 6. * (far + 6. * depth))] {
+                    let (_, at) = infer_cylinder_emboss(&body, &sketch, &regions, depth).unwrap().expect("a round is found");
+                    let result = emboss_cylinder_at(&body, at, &sketch, &regions, depth).unwrap();
+                    assert!(result.shell_count() == 1 && result.validity().is_empty());
+                    let change = volume(&result) - before;
+                    assert!((change - want).abs() < 1e-6, "turn {turn}, depth {depth}: {change} vs {want}");
+                }
+                // One profile over both rounds is not wrapped.
+                assert!(infer_cylinder_emboss(&body, &sketch, &[rect(-16., 18.)], depth).unwrap().is_none());
             }
         }
     }

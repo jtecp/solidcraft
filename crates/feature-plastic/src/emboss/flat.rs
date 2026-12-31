@@ -45,7 +45,7 @@ pub(super) struct Flat {
     /// How far the plane runs on from the seam, square to the axis.
     pub width: f64,
     /// The seam's point at height 0 (level with `o`), the direction along the plane away from
-    /// the wall, and the plane's normal out of the material (the wall's radial at the seam).
+    /// the wall, and the plane's normal out of the material (the wall's own at the seam).
     pub foot: Vec3,
     pub dir: Vec3,
     pub normal: Vec3,
@@ -98,7 +98,7 @@ fn line_ends(body: &Body, edge: usize, tol: f64) -> Option<(Vec3, Vec3)> {
     Some((point(t0)?, point(t1)?))
 }
 
-/// The planes tangent to the outside wall face `face` (a rectangle in angle and height, angles
+/// The planes tangent to wall face `face`, `outside` or in a bore (a rectangle in angle and height, angles
 /// `span` from `wall.radial`, heights `heights` along the axis from `wall.o`) across its two lines
 /// along the axis, each one loop of straight edges (a rectangle, or one a cut has notched) between
 /// the same heights, wholly past the seam, with its material on the wall's side. Any other
@@ -108,6 +108,7 @@ pub(super) fn tangent_flats(
     surfaces: &[Option<Surf>],
     face: usize,
     wall: &Axes,
+    outside: bool,
     span: (f64, f64),
     heights: (f64, f64),
     tol: f64,
@@ -139,7 +140,9 @@ pub(super) fn tangent_flats(
         } else {
             continue;
         };
-        let (normal, round) = wall.at(end);
+        let (away, round) = wall.at(end);
+        // Out of the material: away from the axis outside, towards it in a bore.
+        let normal = if outside { away } else { -away };
         let dir = round * side;
         let others: Vec<usize> = faces_of_edge(body, seam).into_iter().filter(|g| *g != face).collect();
         let [g] = others.as_slice() else { continue };
@@ -156,7 +159,7 @@ pub(super) fn tangent_flats(
         }
         let ends: Option<Vec<(Vec3, Vec3)>> = sides.iter().map(|(s, _)| line_ends(body, *s as usize, tol)).collect();
         let Some(ends) = ends else { continue };
-        let foot = wall.o + normal * wall.r;
+        let foot = wall.o + away * wall.r;
         let reach: Vec<f64> = ends.iter().flat_map(|(a, b)| [*a, *b]).map(|v| (v - foot).dot(dir)).collect();
         let width = reach.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         if reach.iter().any(|d| *d < -tol * 10.0) || !width.is_finite() || width <= tol * 10.0 {
@@ -217,7 +220,7 @@ mod tests {
         // Seen from a sketch tangent at x = -10, its x running towards -y.
         let axes = Axes { o: Vec3::ZERO, axis: Vec3::Z, radial: -Vec3::X, tangent: -Vec3::Y, r: 10. };
         let h = std::f64::consts::FRAC_PI_2;
-        let flats = tangent_flats(&body, &surfaces, wall, &axes, (-h, h), (0., 20.), 1e-7);
+        let flats = tangent_flats(&body, &surfaces, wall, &axes, true, (-h, h), (0., 20.), 1e-7);
         assert_eq!(flats.len(), 2, "{flats:?}");
         for f in &flats {
             assert!((f.x.abs() - 10. * h).abs() < 1e-9 && (f.x.signum() - f.side).abs() < 1e-12, "{f:?}");
@@ -238,6 +241,6 @@ mod tests {
         let rec = tube.record();
         let surfaces: Vec<Option<Surf>> = (0..rec.faces.len()).map(|f| surf_of(rec, f)).collect();
         let wall = surfaces.iter().position(|s| matches!(s, Some(Surf::Cylinder { .. }))).unwrap();
-        assert!(tangent_flats(&tube, &surfaces, wall, &axes, (-h, h), (0., 20.), 1e-7).is_empty());
+        assert!(tangent_flats(&tube, &surfaces, wall, &axes, true, (-h, h), (0., 20.), 1e-7).is_empty());
     }
 }
