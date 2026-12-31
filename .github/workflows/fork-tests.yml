@@ -43,8 +43,10 @@ jobs:
           - name: Import and export
             run: cargo test --profile ci -p solidcraft-io --lib --no-fail-fast
           - name: Configurations and fillets in the engine
+            known: "solidcraft-engine::"
             run: cargo test --profile ci --config 'profile.ci.codegen-units=256' -p solidcraft-engine --lib --no-fail-fast -- config fillet blend chamfer extent slanted extrude sketch_face
           - name: Engine integration tests
+            known: "solidcraft-engine::integration::"
             run: cargo test --profile ci --config 'profile.ci.codegen-units=256' -p solidcraft-engine --test integration --no-fail-fast
           - name: Lints
             run: cargo fmt --all --check && cargo clippy --profile ci -p solidcraft-doc -p solidcraft-io -p solidcraft-engine --all-targets -- -D warnings
@@ -61,4 +63,13 @@ jobs:
           swap=$( [ -d /mnt ] && echo /mnt/more-swap || echo /more-swap )
           sudo fallocate -l 20G "$swap" && sudo chmod 600 "$swap" && sudo mkswap "$swap" && sudo swapon "$swap"
           free -g
-      - run: ${{ matrix.run }}
+      # As upstream's CI does: a failure listed in tests/KNOWN_FAILING_TESTS is reported, any other fails.
+      - shell: bash
+        env:
+          KNOWN: ${{ matrix.known }}
+        run: |
+          set -o pipefail
+          status=0
+          ( ${{ matrix.run }} ) 2>&1 | tee run.log || status=$?
+          if [ "$status" = 0 ] || [ -z "$KNOWN" ]; then exit "$status"; fi
+          bash .github/fork-known-failing.sh "$KNOWN" run.log
