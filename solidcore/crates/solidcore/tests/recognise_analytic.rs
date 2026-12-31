@@ -125,6 +125,65 @@ fn a_cylinder_form_is_its_cylinder_far_from_the_origin() {
     }
 }
 
+/// A drawn quarter circle extruded along a coordinate axis: the normals have no component along
+/// it at all, so the axis's bare direction is an exact null vector of their line complex, beside
+/// the axis itself.
+#[test]
+fn a_cylinder_form_along_a_coordinate_axis_is_its_cylinder() {
+    let k = Kernel::default();
+    let turned = |[x, y, z]: [f64; 3], by: usize| match by {
+        0 => [x, y, z],
+        1 => [z, x, y],
+        _ => [y, z, x],
+    };
+    // the axis along z, and turned on to x and y; either way round
+    for by in 0..3 {
+        for flip in [1.0, -1.0] {
+            let rows = [(40.0, 25.25, 1.0), (40.0, 30.0, W), (35.25, 30.0, 1.0)]
+                .iter()
+                .map(|&(a, b, w)| {
+                    [0.0, 40.0]
+                        .iter()
+                        .map(|&h| {
+                            let [x, y, z] = turned([a * flip, b, h], by);
+                            CPoint::new(x * w, y * w, z * w, w)
+                        })
+                        .collect()
+                })
+                .collect();
+            let nurb = solidcore::nurbs::srf_basic::Surface::new(
+                rows,
+                2,
+                1,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 40.0, 40.0],
+            )
+            .unwrap();
+            let form = BSplineSurface::from_nurb(nurb, true);
+            let r = analytic_of_form(&k, &form, 0.0).unwrap();
+            let Some((
+                true,
+                Implicit::Cone {
+                    origin,
+                    axis,
+                    radius,
+                    tan_angle,
+                },
+            )) = r.map(|r| (r.exact, r.implicit))
+            else {
+                panic!("turned {by}, {flip}: not a cylinder: {r:?}");
+            };
+            let [x, y, z] = turned([0.0, 0.0, 1.0], by);
+            let along = Vec3::new(x, y, z);
+            assert!(tan_angle == 0.0 && close(radius, 4.75, 10.0));
+            assert!(axis.cross(along).length() <= 1e-12, "{axis:?}");
+            let [x, y, z] = turned([35.25 * flip, 25.25, 0.0], by);
+            let off = (origin - Vec3::new(x, y, z)).cross(along).length();
+            assert!(off <= 1e-12 * 40.0, "{off}");
+        }
+    }
+}
+
 #[test]
 fn a_cone_form_is_its_cone() {
     let k = Kernel::default();

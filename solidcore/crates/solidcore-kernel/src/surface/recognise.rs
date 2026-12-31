@@ -596,12 +596,11 @@ impl Samples {
         if let Some(a) = self.sphere()?.and_then(fits) {
             return Ok(Some(a));
         }
-        let Some((origin, axis)) = self.axis()? else {
-            return Ok(None);
-        };
-        for candidate in self.revolved(origin, axis)? {
-            if let Some(a) = fits(candidate) {
-                return Ok(Some(a));
+        for (origin, axis) in self.axes()?.into_iter().flatten() {
+            for candidate in self.revolved(origin, axis)? {
+                if let Some(a) = fits(candidate) {
+                    return Ok(Some(a));
+                }
             }
         }
         Ok(None)
@@ -643,9 +642,21 @@ impl Samples {
         Ok((radius.is_finite() && radius > 0.0).then_some(Implicit::Sphere { centre, radius }))
     }
 
-    /// The axis every normal line meets, least squares (the eigenvector of the normals' line
-    /// complex of least eigenvalue): a point of it and its unit direction.
+    /// The axis every normal line meets best ([`Self::axes`]'s first).
     fn axis(&self) -> Result<Option<(Vec3, Vec3)>> {
+        let [least, _] = self.axes()?;
+        Ok(least)
+    }
+
+    /// The two lines that every normal line comes nearest to meeting, least squares (the
+    /// eigenvectors of the normals' line complex of the two least eigenvalues, the least first):
+    /// a point of each and its unit direction, `None` for one that is no line but a direction.
+    ///
+    /// The second is a cylinder's: its normals also all lie square to its axis, so the complex of
+    /// the axis's bare direction holds them as exactly as the axis's own. Of two eigenvalues 0 to
+    /// rounding either may be the lesser, and with the axis along a coordinate axis the bare
+    /// direction is a unit vector the elimination returns as it is, with no line in it.
+    fn axes(&self) -> Result<[Option<(Vec3, Vec3)>; 2]> {
         let mut m = [0.0_f64; 36];
         for &(p, n) in &self.normals {
             let q = (p - self.centroid) * (1.0 / self.size);
@@ -660,18 +671,21 @@ impl Samples {
             }
         }
         let Ok(eig) = Matrix::from_row_major(6, 6, m.to_vec())?.eigen_system_jacobi() else {
-            return Ok(None);
+            return Ok([None; 2]);
         };
         // the eigenvalues ascend: column 0 is the least's
-        let v = |r| eig.vectors.at(r, 0);
-        let a = Vec3::new(v(0)?, v(1)?, v(2)?);
-        let b = Vec3::new(v(3)?, v(4)?, v(5)?);
-        let Some((len, axis)) = a.length_and_unit() else {
-            return Ok(None);
+        let line = |column| -> Result<Option<(Vec3, Vec3)>> {
+            let v = |r| eig.vectors.at(r, column);
+            let a = Vec3::new(v(0)?, v(1)?, v(2)?);
+            let b = Vec3::new(v(3)?, v(4)?, v(5)?);
+            let Some((len, axis)) = a.length_and_unit() else {
+                return Ok(None);
+            };
+            // the axis's point nearest the centroid, `a x b / |a|^2`, back in place
+            let near = axis.cross(b * (1.0 / len));
+            Ok(Some((self.centroid + near * self.size, axis)))
         };
-        // the axis's point nearest the centroid, `a x b / |a|^2`, back in place
-        let near = axis.cross(b * (1.0 / len));
-        Ok(Some((self.centroid + near * self.size, axis)))
+        Ok([line(0)?, line(1)?])
     }
 
     /// The cylinder, cone and torus about the axis through `origin` along the unit `axis`

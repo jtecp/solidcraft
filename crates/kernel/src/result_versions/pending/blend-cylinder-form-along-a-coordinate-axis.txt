@@ -1,0 +1,1 @@
+blend: a drawn arc extruded exactly along a coordinate axis is known as a cylinder wherever a face is read for one
