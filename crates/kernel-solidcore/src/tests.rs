@@ -3227,6 +3227,39 @@ fn draft_of_a_pocket_on_a_body_with_a_far_rounded_edge() {
     assert_eq!(m.merged.faces, faces_before, "the round and every other face survive");
 }
 
+/// The floor of a block with two crossing hollows whose arris is rounded, tilted into the block:
+/// the floor's corners with the round and a hollow lie on the edge the two touch along, and move
+/// up it. The draft is the block cut by the tilted plane, which the boolean makes on its own.
+/// Two refusals stood in the way: the round's outline runs along its spline's side to within the
+/// last bit only, and past the edge's ends the round's extension leaves the hollow.
+#[test]
+fn draft_of_a_floor_beside_a_round_between_two_hollows() {
+    let q = 0.5f64.sqrt();
+    let far = Vec3::new(30.0, 30.0, 0.0);
+    let neutral = Plane { origin: far, x: Vec3::new(q, -q, 0.0), y: Vec3::Z };
+    // across the neutral line, into the block and up
+    let across = Plane { origin: far, x: Vec3::new(-q, -q, 0.0), y: Vec3::Z };
+    for (radius, down, round, degrees) in [(12.0, 2.0, 3.0, 10f64), (11.5, 2.28, 3.0, 10.0), (12.0, 3.0, 2.0, 5.0), (13.0, 1.0, 2.5, 8.0)] {
+        let what = format!("hollows of radius {radius}, {down} down, round {round}, {degrees} degrees");
+        let block = box_solid(Vec3::new(5.0, 5.0, 0.0), Vec3::new(30.0, 30.0, 20.0)).unwrap();
+        let along_y = cylinder(Vec3::new(0.0, -1.0, -down), Vec3::Y, radius, 40.0).unwrap();
+        let along_x = cylinder(Vec3::new(-1.0, 0.0, -down), Vec3::X, radius, 40.0).unwrap();
+        let b = boolean(&block, &along_y, BoolOp::Cut).unwrap().unwrap();
+        let b = boolean(&b, &along_x, BoolOp::Cut).unwrap().unwrap();
+        let at = (radius * radius - (4.0 + down) * (4.0 + down)).sqrt();
+        let b = fillet(&b, &[Vec3::new(at, at, 4.0)], round).unwrap();
+        let angle = degrees.to_radians();
+        let d = draft(&b, &[Vec3::new(24.0, 24.0, 0.0)], &neutral, Vec3::new(-q, -q, 0.0), angle).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(d.validity().is_empty(), "{what}: {:?}", d.validity());
+        let under = Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(60.0, 0.0), Vec2::new(60.0, 60.0 * angle.det_tan())]), holes: vec![] };
+        let under = extrude(&across, &[under], -50.0, 50.0).unwrap().pop().unwrap();
+        let cut = measure(&boolean(&b, &under, BoolOp::Cut).unwrap().unwrap()).unwrap();
+        let m = measure(&d).unwrap();
+        assert!((m.volume - cut.volume).abs() < 1e-3, "{what}: {} against {}", m.volume, cut.volume);
+        assert_eq!(m.faces, cut.faces, "{what}");
+    }
+}
+
 /// A round wall is stored in pieces (a cylinder's two halves); one pick drafts all of it (#547).
 /// A hole drafted from the top narrows going down: a frustum from R 10 to 10 − 25 · tan 5°.
 #[test]

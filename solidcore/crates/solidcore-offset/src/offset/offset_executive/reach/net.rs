@@ -1745,8 +1745,9 @@ impl Net {
         self.offset.is_none() && form.gw_nurb() == Some(&self.nurb)
     }
 
-    /// A straight, isoparametric trim along a clamped boundary of the net. The
-    /// extracted control row lies on the net and the UV trim supplies its range.
+    /// A straight, isoparametric trim along a clamped boundary of the net, to within a few
+    /// roundings of the side's parameter. The extracted control row lies on the net and the
+    /// UV trim supplies its range.
     pub(super) fn boundary_trim(&self, trim: &Curve) -> Result<Option<(BSplineCurve, Extent1d)>> {
         let line;
         let form = match trim.kind() {
@@ -1766,17 +1767,39 @@ impl Net {
         let ends = form.ends()?;
         let (a, b) = (ends.start, ends.end);
         let [(u0, u1), (v0, v1)] = self.range;
-        let (at, direction, start, end, lower, upper) = if a.x == b.x && (a.x == u0 || a.x == u1) {
-            (a.x, Direction::V, a.y, b.y, v0, v1)
-        } else if a.y == b.y && (a.y == v0 || a.y == v1) {
-            (a.y, Direction::U, a.x, b.x, u0, u1)
+        // a trim made by an intersection or a rebuild runs along the side to within a few
+        // roundings of its parameter only; the row, not the trim, is what the crossing is proved
+        // on, and the trim gives the part of it the face uses
+        let near = |x: f64, side: f64, other: f64| {
+            (x - side).abs() <= 8.0 * f64::EPSILON * side.abs().max(other.abs())
+        };
+        let along = |x: f64, y: f64, (lo, hi): (f64, f64)| {
+            [(lo, hi), (hi, lo)]
+                .into_iter()
+                .find(|&(side, other)| near(x, side, other) && near(y, side, other))
+                .map(|(side, _)| side)
+        };
+        let (at, direction, start, end, (lower, upper)) = if let Some(u) = along(a.x, b.x, (u0, u1))
+        {
+            (u, Direction::V, a.y, b.y, (v0, v1))
+        } else if let Some(v) = along(a.y, b.y, (v0, v1)) {
+            (v, Direction::U, a.x, b.x, (u0, u1))
         } else {
             return Ok(None);
         };
         if !(start.is_finite() && end.is_finite()) {
             return Ok(None);
         }
-        let (lo, hi) = (start.min(end), start.max(end));
+        let inside = |x: f64| {
+            if near(x, lower, upper) {
+                lower
+            } else if near(x, upper, lower) {
+                upper
+            } else {
+                x
+            }
+        };
+        let (lo, hi) = (inside(start.min(end)), inside(start.max(end)));
         if !(lower <= lo && lo < hi && hi <= upper) {
             return Ok(None);
         }
@@ -3911,6 +3934,34 @@ mod tests {
         )
         .unwrap();
         Surface::from(BSplineSurface::from_gw_nurb(&patch))
+    }
+
+    /// A trim along the quarter cylinder's side u = 1 is its row there, the line x = 0, y = 2,
+    /// also where an intersection left the trim a rounding off the side at one end or both, or
+    /// past the row's own end; a trim a part in 10¹² inside is no trim of the row.
+    #[test]
+    fn a_trim_a_rounding_off_a_side_is_that_sides() {
+        let k = Kernel::default();
+        let n = net(&k, &quarter_cylinder());
+        let eps = f64::EPSILON;
+        let trim = |a: (f64, f64), b: (f64, f64)| {
+            let at = |(u, v): (f64, f64)| Vec3::new(u, v, 0.0);
+            let line = BSplineCurve::create_line_segment(2, at(a), at(b)).unwrap();
+            n.boundary_trim(&Curve::from(line)).unwrap()
+        };
+        for (a, b, lo, hi) in [
+            ((1.0, 0.25), (1.0, 0.75), 0.25, 0.75),
+            ((1.0 - eps, 0.75), (1.0 - eps, 0.25), 0.25, 0.75),
+            ((1.0 - eps, 0.25), (1.0 + 2.0 * eps, 0.75), 0.25, 0.75),
+            ((1.0 - eps, -eps), (1.0, 1.0 + eps), 0.0, 1.0),
+        ] {
+            let (row, over) = trim(a, b).unwrap();
+            assert_eq!((over.min(), over.max()), (lo, hi), "{a:?} to {b:?}");
+            let p = Curve::from(row).evaluate_point(&k, 0.5).unwrap();
+            assert!((p - Vec3::new(0.0, 2.0, 1.5)).length() < 1e-14, "{p:?}");
+        }
+        assert!(trim((1.0 - 1e-12, 0.25), (1.0 - 1e-12, 0.75)).is_none());
+        assert!(trim((1.0, 0.25), (1.0 - 1e-12, 0.75)).is_none());
     }
 
     /// A boundary row on a plane is the corner's only where it passes the corner's vertex:

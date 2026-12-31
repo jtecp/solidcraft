@@ -174,7 +174,8 @@
 //!   fails when the lifted edge drops onto the other extended surface farther than ten
 //!   times `max(edge tolerance, approximation tolerance)`
 //!   ([`OffsetFailure::LooseTangentEdge`]), and `EdgeuseOffset` passes that refusal on
-//!   (the fork's tangency-labs/smlib@23c5b0a); any other failure of `ExtendTrimEdges` is
+//!   (the fork's tangency-labs/smlib@23c5b0a); the edge is extended only as far as the two
+//!   surfaces stay together there ([`part_that_meets`]); any other failure of `ExtendTrimEdges` is
 //!   only reported, as upstream's (the fork's passed every failure on, refusing a lone
 //!   disc's lamina edge).
 //! - **UV curve off the extended domain (#21743, not upstream).** `ExtendTrimEdges`
@@ -2783,6 +2784,69 @@ fn open_edge_ends_apart<O: ClassObject>(
         .ok_or(dangling("edge without other vertex"))?;
     Ok(distance(brep.vertex_point(v0)?, brep.vertex_point(v1)?) > tol)
 }
+
+/// Not upstream: the part of `over`, the interval of a tangent edge's extended curve `lifted`,
+/// on which the curve lies within `tol` of the other face's extended surface: from the edge's
+/// own interval `edge` outwards to where the two part, by halving. `None` where nothing is to be
+/// cut off (the curve ends on the surface at both ends) or where the faces do not meet along the
+/// edge itself. A choice of how far to extend only: the drop of the part kept is judged as every
+/// other ([`drop_is_loose`]).
+///
+/// # Errors
+///
+/// Those of the evaluations and the point drops.
+fn part_that_meets(
+    k: &Kernel,
+    lifted: &Curve,
+    (surface, domain): (&Surface, &Extent2d),
+    [over, edge]: [&Extent1d; 2],
+    tol: f64,
+) -> Result<Option<Extent1d>> {
+    let meets = |t: f64| -> Result<bool> {
+        let p = lifted.evaluate_point(k, t)?;
+        let dropped = surface.drop_point::<NoObject>(k, p, domain, &DropPointOptions::default())?;
+        let on = surface.evaluate_point(k, dropped.result_uv)?;
+        Ok(dropped.success && !drop_is_loose(distance(p, on), tol))
+    };
+    let ends = [
+        (over.min(), over.min().max(edge.min())),
+        (over.max(), over.max().min(edge.max())),
+    ];
+    let mut kept = [0.0; 2];
+    let mut cut = false;
+    for (kept, (end, start)) in kept.iter_mut().zip(ends) {
+        *kept = end;
+        if !meets(end)? {
+            cut = true;
+            let (mut good, mut bad) = (start, end);
+            for _ in 0..PART_HALVINGS {
+                let middle = 0.5 * (good + bad);
+                if meets(middle)? {
+                    good = middle;
+                } else {
+                    bad = middle;
+                }
+            }
+            *kept = good;
+        }
+    }
+    if !cut {
+        return Ok(None);
+    }
+    for i in 0..=PART_SAMPLES {
+        if !meets(edge.evaluate(f64::from(i) / f64::from(PART_SAMPLES)))? {
+            return Ok(None);
+        }
+    }
+    let [lo, hi] = kept;
+    Ok((lo < hi).then(|| Extent1d::from_min_max(lo, hi)))
+}
+
+/// The halvings [`part_that_meets`] finds the end of the part by: to a millionth of the curve.
+const PART_HALVINGS: usize = 20;
+
+/// The points of the edge itself [`part_that_meets`] looks at.
+const PART_SAMPLES: u32 = 8;
 
 /// Not upstream (WR-530): whether a tangent edge's new curve, dropped onto the other
 /// face's new surface, lands `max_drop_to_surf` from it, past `meet_tol`: the faces no
@@ -11182,18 +11246,48 @@ impl OffsetGeometryCreation {
         // starts and where an edge that ends on its face's side runs onto the surface's
         // extension: a span across either was fitted only to the fit's shortest span, up to
         // 1.2e-4 mm off there, and its end missed the vertex's offset.
-        let lifted = ext_surface
-            .lift_curve_matching_parameterization_breaking_at(
+        let lift = |uv: &BSplineCurve, over: &Extent1d| -> Result<Curve> {
+            Ok(ext_surface
+                .lift_curve_matching_parameterization_breaking_at(
+                    k,
+                    &ext_domain,
+                    &Curve::from(uv.clone()),
+                    over,
+                    thread_corner::rail_lift_tolerance(edge_tol, shifted_rail_tolerance),
+                    false,
+                    &[ivl.min(), ivl.max()],
+                )?
+                .curve)
+        };
+        let mut lifted_curve = lift(&uv_curve_extended, &ext_ivl)?;
+        // Not upstream: two tangent faces meet along their edge only, and past its ends their
+        // extensions part (a round runs on as its net does, the cylinder it touches turns on),
+        // so an edge extended ten lengths left the other surface however well the faces meet,
+        // and a move that only shortens the edge was refused. It is extended as far as the two
+        // surfaces stay together.
+        if let (true, Some((other_h, other_domain)), Some(off)) = (
+            executive.is_local_operation(),
+            other_ext_surf.filter(|(h, _)| *h != ext_surf_h),
+            offset_edgeuse,
+        ) {
+            let off_edge = brep
+                .edgeuse_edge(off)?
+                .ok_or(dangling("edge use without edge"))?;
+            let meet_tol =
+                10.0 * smos_max(brep.edge_tolerance(off_edge)?, self.this_approx_tol_3d());
+            let other = surface_of(brep, other_h)?.clone_for_evaluation()?;
+            if let Some(mut part) = part_that_meets(
                 k,
-                &ext_domain,
-                &Curve::from(uv_curve_extended.clone()),
-                &ext_ivl,
-                thread_corner::rail_lift_tolerance(edge_tol, shifted_rail_tolerance),
-                false,
-                &[ivl.min(), ivl.max()],
-            )?
-            .curve;
-        let lifted_curve = lifted;
+                &lifted_curve,
+                (&other, &other_domain),
+                [&ext_ivl, &ivl],
+                0.5 * meet_tol,
+            )? {
+                uv_curve_extended.trim(k, &mut part, TrimMode::Notify)?;
+                ext_ivl = uv_curve_extended.natural_interval();
+                lifted_curve = lift(&uv_curve_extended, &ext_ivl)?;
+            }
+        }
 
         // When the Edgeuse is not lamina - build the 2nd UVTrimCurve on the other Surface
         let mut uv_curve_extended_h: Option<O> = None;
