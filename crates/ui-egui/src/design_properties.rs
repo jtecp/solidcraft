@@ -1170,7 +1170,21 @@ mod tests {
         h.step(&json!({"start": "document.metadata"})).unwrap();
         h.frames(2);
         let labels: Vec<&str> = keys(Owner::Design).map(|k| english.text(k.label)).collect();
-        assert_eq!(labels, ["Project", "Part number", "Revision", "Author", "Organization", "Description", "Material", "Finish", "License"]);
+        assert_eq!(
+            labels,
+            [
+                "Project",
+                "Part number",
+                "Revision",
+                "Author",
+                "Organization",
+                "Description",
+                "Material",
+                "Finish",
+                "Parameter that counts saves",
+                "License"
+            ]
+        );
         for label in &labels {
             assert!(h.widget(label).is_some(), "{label}");
         }

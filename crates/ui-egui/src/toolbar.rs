@@ -1139,7 +1139,22 @@ pub fn save(app: &mut SolveApp) {
         app.set_status(tr!("document.read_only_save"), false);
         save_copy(app);
     } else {
+        count_save(app);
         crate::save_job::start(app, "file.save", provenance_params(app));
+    }
+}
+
+/// Raise the design's save counter ([`solidcraft_engine::doc::metadata::SAVE_COUNTER`]) before its
+/// changes are saved, as a parameter edit of its own, so the texts that show it are in the file.
+/// A design without unsaved changes keeps its number. A save that then fails leaves the number
+/// raised: Undo takes it back.
+fn count_save(app: &mut SolveApp) {
+    if app.saving.is_some() || !app.session.is_dirty() {
+        return;
+    }
+    let Some((name, count)) = app.session.doc.next_save_count(None) else { return };
+    if let Err(e) = app.run("parameters.change", json!({"name": name, "expression": count.to_string()})) {
+        app.set_status(e, true);
     }
 }
 

@@ -55,7 +55,7 @@ impl Names<'_> {
             BODY => Some(self.body.unwrap_or(self.design)),
             COMPONENT => Some(self.component.unwrap_or(self.design)),
             SOURCE => Some(self.source.unwrap_or(self.design)),
-            _ => keys(Owner::Design).find(|k| k.name == name).map(|k| self.metadata.text(k.name).unwrap_or_default()),
+            _ => placeholder_keys().find(|k| k.name == name).map(|k| self.metadata.text(k.name).unwrap_or_default()),
         }
     }
 }
@@ -236,6 +236,11 @@ fn fill(template: &str, names: &Names) -> String {
     out
 }
 
+/// The design properties a name can hold: each but the save counter, which names a parameter.
+fn placeholder_keys() -> impl Iterator<Item = &'static solidcraft_engine::doc::metadata::Key> {
+    keys(Owner::Design).filter(|k| k.name != solidcraft_engine::doc::metadata::SAVE_COUNTER)
+}
+
 /// Every placeholder with what it stands for, one per line, for the setting's help.
 pub(crate) fn placeholder_list() -> String {
     let own = [
@@ -245,7 +250,7 @@ pub(crate) fn placeholder_list() -> String {
         (SOURCE, "prefs.export_name.source"),
     ];
     own.into_iter()
-        .chain(keys(Owner::Design).map(|k| (k.name, k.label)))
+        .chain(placeholder_keys().map(|k| (k.name, k.label)))
         .map(|(name, label)| format!("{{{name}}}  {}", solidcraft_ui_text::tr_by_id(label)))
         .collect::<Vec<_>>()
         .join("\n")

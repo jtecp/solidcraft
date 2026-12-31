@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.design_properties.save_counter": "معلمة عدّاد الحفظ"
+  },
+  "de": {
+    "ui.design_properties.save_counter": "Parameter, der Speicherungen zählt"
+  },
+  "en": {
+    "ui.design_properties.save_counter": "Parameter that counts saves"
+  },
+  "he": {
+    "ui.design_properties.save_counter": "פרמטר שסופר שמירות"
+  },
+  "ja": {
+    "ui.design_properties.save_counter": "保存回数を数えるパラメータ"
+  },
+  "ko": {
+    "ui.design_properties.save_counter": "저장 횟수를 세는 매개변수"
+  },
+  "vi": {
+    "ui.design_properties.save_counter": "Tham số đếm số lần lưu"
+  },
+  "zh": {
+    "ui.design_properties.save_counter": "统计保存次数的参数"
+  }
+}

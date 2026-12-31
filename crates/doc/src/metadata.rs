@@ -46,6 +46,12 @@ pub const MATERIAL: &str = "material";
 /// The windows offer common values to pick from, never enforced.
 pub const FINISH: &str = "finish";
 
+/// The number parameter that counts the design's saves: a user parameter holding a whole number,
+/// which the window's Save raises by one before it writes a changed design
+/// ([`crate::Document::next_save_count`]), so a text that shows it (`number(Version, 0, 3)`) is
+/// marked with the file's version. A design only.
+pub const SAVE_COUNTER: &str = "save_counter";
+
 /// Where a key may be set: on the design, on a component, or on both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -102,6 +108,7 @@ pub static KEYS: &[Key] = &[
     Key { name: DESCRIPTION, scope: Scope::Both, label: "ui.design_properties.description", check: text },
     Key { name: MATERIAL, scope: Scope::Both, label: "ui.design_properties.material", check: text },
     Key { name: FINISH, scope: Scope::Both, label: "ui.design_properties.finish", check: text },
+    Key { name: SAVE_COUNTER, scope: Scope::Design, label: "ui.design_properties.save_counter", check: text },
     Key { name: LICENSE, scope: Scope::Both, label: "ui.design_properties.license", check: text },
 ];
 
@@ -468,6 +475,18 @@ fn check(owner: Owner, key: &str, value: Value) -> Result<Option<Value>> {
 }
 
 impl crate::Document {
+    /// The parameter that counts this design's saves ([`SAVE_COUNTER`], or `counter` in its place)
+    /// and the number its next save has. `None` without one, or when it is no user parameter
+    /// that holds a whole number as typed (an expression, a text, a number with its unit typed
+    /// and one past 2^53 count nothing). The parameter's own unit does not matter.
+    pub fn next_save_count(&self, counter: Option<&str>) -> Option<(String, u64)> {
+        let name = counter.or_else(|| self.metadata.text(SAVE_COUNTER))?.trim();
+        let p = self.params.iter().find(|p| p.name == name && !p.model && p.unit != "text")?;
+        let digits = p.expr.trim();
+        let count: u64 = digits.parse().ok().filter(|n| *n < 1 << 53 && digits.bytes().all(|b| b.is_ascii_digit()))?;
+        Some((p.name.clone(), count + 1))
+    }
+
     /// This design with every part number built from an expression ([`PART_NUMBER_EXPRESSION`])
     /// worked out as the parameters make it now (#26038); `None` when none changes. An expression
     /// that can't be worked out keeps the part number it had. A design without one costs nothing.
@@ -760,9 +779,9 @@ mod tests {
     #[test]
     fn each_key_is_one_row_in_the_order_the_dialog_shows() {
         let names: Vec<&str> = KEYS.iter().map(|k| k.name).collect();
-        assert_eq!(names, [PROJECT, PART_NUMBER, REVISION, AUTHOR, ORGANIZATION, DESCRIPTION, MATERIAL, FINISH, LICENSE]);
+        assert_eq!(names, [PROJECT, PART_NUMBER, REVISION, AUTHOR, ORGANIZATION, DESCRIPTION, MATERIAL, FINISH, SAVE_COUNTER, LICENSE]);
         // The material and finish follow the description (what the part is, then what it is made of
-        // and finished with); the licence stays last, as the dialog's closing legal line.
+        // and finished with), then the parameter that counts a design's saves; the licence stays last, as the dialog's closing legal line.
         for (i, k) in KEYS.iter().enumerate() {
             assert!(!names[..i].contains(&k.name), "`{}` has two rows", k.name);
             assert!(!k.name.is_empty() && !is_namespaced(k.name), "`{}` is unprefixed", k.name);
@@ -773,15 +792,15 @@ mod tests {
             assert!(!is_well_known(name), "{name:?}");
         }
         // Every key SolidCraft took on the design and on a component before the table still is.
-        let rows = "project, part_number, revision, author, organization, description, material, finish, license";
+        let rows = "project, part_number, revision, author, organization, description, material, finish";
         assert_eq!(
             key_list(Design),
-            format!("{rows}, {CACHE_LEVEL}, {ALSO_EXPORT}"),
-            "a design also takes its saved model level and its also-export formats"
+            format!("{rows}, {SAVE_COUNTER}, {LICENSE}, {CACHE_LEVEL}, {ALSO_EXPORT}"),
+            "a design also takes its save counter, its saved model level and its also-export formats"
         );
         assert_eq!(
             key_list(Component),
-            format!("{rows}, {BOM_TYPE}, {BOM_QUANTITY}, {VIRTUAL}"),
+            format!("{rows}, {LICENSE}, {BOM_TYPE}, {BOM_QUANTITY}, {VIRTUAL}"),
             "a component also takes its bill of materials type, quantity and virtual flag (material and finish are keys of both)"
         );
     }
@@ -809,9 +828,9 @@ mod tests {
         assert_eq!(
             refusal(Design, "colour"),
             "`colour` is not a design property: SolidCraft's are project, part_number, revision, author, organization, \
-             description, material, finish, license, cache_level, also_export; another tool's data goes under a reverse-DNS key such as \
+             description, material, finish, save_counter, license, cache_level, also_export; another tool's data goes under a reverse-DNS key such as \
              `com.example.tool`",
-            "the design's wording, with its saved model level and also-export formats"
+            "the design's wording, with its save counter, saved model level and also-export formats"
         );
         assert_eq!(
             refusal(Component, "colour"),

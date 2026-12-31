@@ -3088,6 +3088,11 @@ impl Document {
                 n += 1;
             }
         }
+        // The parameter that counts the design's saves.
+        if let Some(to) = next.metadata.text(crate::metadata::SAVE_COUNTER).and_then(|counter| lookup(counter.trim())).map(str::to_owned) {
+            next.metadata.set(crate::metadata::Owner::Design, crate::metadata::SAVE_COUNTER, to.into())?;
+            n += 1;
+        }
         // Sheet metal and plastic rules and canvas planes hold expressions too (#4420).
         let rules = next.sheet.rules.iter_mut().flat_map(|r| r.fields_mut()).chain(next.plastic.rules.iter_mut().flat_map(|r| r.fields_mut()));
         // `Thickness` outside a rule's own thickness is the rule's, not the parameter (#9623).

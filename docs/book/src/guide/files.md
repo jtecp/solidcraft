@@ -870,6 +870,12 @@ none, and is saved exactly as before:
   given a `cache_level` of its own. Without it a save from the window does as Preferences says,
   and a save from a script or the command line uses level 6. Only a design takes it, not a component. In the window it is the
   **Saved model compression** row: Fastest (1), Balanced (6), Smallest (9), or Default.
+- **`save_counter`** (**Parameter that counts saves** in the window) is the name of a user parameter
+  that holds a whole number, such as `Version` at 65. **File → Save** raises it by
+  one before it writes a design with unsaved changes, as an edit of its own that Undo takes back.
+  A sketch text `'v' + number(Version, 0, 3)` then marks the part with the file's version, `v066`.
+  Save As, Save All and a save from a script leave the number as it is; a script changes the
+  parameter itself. Renaming the parameter keeps it the counter. Only a design takes it.
 - **Other tools keep their data under one reverse-DNS key** of their own (`com.example.tool`:
   two or more dot-separated labels of letters, digits, `-` and `_`), holding an object. A tool
   writes only under its own key and leaves the others alone.
