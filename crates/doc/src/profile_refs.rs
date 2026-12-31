@@ -1269,10 +1269,10 @@ fn selection_indices_in(
 }
 
 /// The letters of the texts `links` among the profiles of `ss`, in profile order: each profile
-/// whose outer loop is made of one of those texts' curves alone, less the letters' counters. A
-/// profile whose outer loop mixes a picked text's curves with other curves (a line drawn across a
-/// letter, or another picked text that new words run into) is refused: which of its pieces the
-/// text meant cannot be told.
+/// whose outer loop is made of one of those texts' curves alone, less the letters' counters. Where
+/// other curves cut a letter (a line drawn across it), all its pieces are its profiles
+/// ([`cut_letters`]). Two of the picked texts run into each other (new words) are refused: which
+/// of the pieces they meant cannot be told.
 fn text_region_indices(ss: &SolvedSketch, links: &[String]) -> Result<Vec<usize>> {
     use solidcraft_sketch::LinkKind;
     if links.is_empty() || links.len() > MAX_SELECTIONS || links.iter().collect::<BTreeSet<_>>().len() != links.len() {
@@ -1289,21 +1289,64 @@ fn text_region_indices(ss: &SolvedSketch, links: &[String]) -> Result<Vec<usize>
     let owner = |id: &String| link_of.get(id.as_str()).copied().flatten().filter(|link| wanted.contains(link));
     let counters = solidcraft_sketch::text_counters(sk, &ss.profiles);
     let mut indices = Vec::new();
+    let mut cut = false;
     for (index, profile) in ss.profiles.iter().enumerate() {
-        let Some(text) = profile.outer_curves.iter().find_map(owner) else {
-            continue;
-        };
-        if !profile.outer_curves.iter().all(|id| owner(id) == Some(text)) {
-            return Err(DocError::Invalid(format!("other curves of {} now cut into a picked text's letters; pick its profiles again", ss.name)));
+        let texts: BTreeSet<&str> = profile.outer_curves.iter().filter_map(owner).collect();
+        if texts.len() > 1 {
+            return Err(DocError::Invalid(format!("the picked texts of {} now cut into each other; pick its profiles again", ss.name)));
         }
+        if texts.is_empty() {
+            continue;
+        }
+        cut |= !profile.outer_curves.iter().all(|id| owner(id).is_some());
         if !counters.get(index).copied().unwrap_or(false) {
             indices.push(index);
         }
+    }
+    if cut {
+        indices = cut_letters(ss, &wanted);
     }
     if indices.is_empty() {
         return Err(DocError::Unknown(format!("letters of the picked text in {}", ss.name)));
     }
     Ok(indices)
+}
+
+/// The profiles of `ss` that lie inside the letters of the texts `wanted`, the letters found from
+/// each text's own outlines with every other curve left out: a point is in a letter when an odd
+/// number of its text's outlines surround it (an O's ring is in one, its counter in two). A closed
+/// curve drawn inside a letter leaves a hole in it, as in a letter that nothing cuts.
+fn cut_letters(ss: &SolvedSketch, wanted: &BTreeSet<&str>) -> Vec<usize> {
+    let link_of: std::collections::HashMap<&str, Option<&str>> =
+        ss.sketch.curves.iter().map(|curve| (curve.id.as_str(), curve.link.as_deref())).collect();
+    let texts: Vec<Vec<solidcraft_sketch::Profile>> = wanted
+        .iter()
+        .map(|text| {
+            let mut own = ss.sketch.clone();
+            for curve in &mut own.curves {
+                curve.construction |= curve.link.as_deref() != Some(*text);
+            }
+            solidcraft_sketch::find_profiles(&own)
+        })
+        .collect();
+    let inside: Vec<usize> = ss
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, profile)| {
+            let at = profile.region.interior_point();
+            texts.iter().any(|outlines| outlines.iter().filter(|o| o.region.outer.contains(at)).count() % 2 == 1)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let drawn_hole = |index: &usize| {
+        ss.profiles.get(*index).is_some_and(|profile| {
+            let own = profile.outer_curves.iter().any(|id| link_of.get(id.as_str()).copied().flatten().is_some_and(|link| wanted.contains(link)));
+            let at = profile.region.interior_point();
+            !own && inside.iter().any(|i| i != index && ss.profiles.get(*i).is_some_and(|piece| piece.region.outer.contains(at)))
+        })
+    };
+    inside.iter().filter(|index| !drawn_hole(index)).copied().collect()
 }
 
 /// A link of the sketch that projects a model face's outline ([`ProfileSel::LinkedFaces`]).

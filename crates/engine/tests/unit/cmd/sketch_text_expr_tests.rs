@@ -590,6 +590,43 @@ fn a_cut_of_two_texts_that_new_words_run_together_is_an_error() {
     assert!(cut.error.as_deref().is_some_and(|e| e.contains("cut into")), "{:?}", cut.error);
 }
 
+/// A text picked as a whole keeps its letters when other curves of its sketch are drawn across
+/// them, as when nothing crosses it: the cut takes every piece of each letter, no counter, and
+/// nothing of what crosses them. A circle drawn inside a letter leaves its hole, as before.
+#[test]
+fn a_cut_of_a_text_other_curves_cross_takes_its_whole_letters() {
+    let cut = |crossing: &[(&str, Value)]| {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": -10}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let link = run(&mut s, "sketch.text", json!({"text": "PAL", "at": [5, 5], "height": 20}))["link"].clone();
+        for (command, params) in crossing {
+            run(&mut s, command, params.clone());
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let profiles = json!({"type": "text_regions", "links": [link]});
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": profiles, "distance": -1, "operation": "cut"}));
+        no_trouble(&s);
+        30000.0 - volume(&mut s)
+    };
+    let whole = cut(&[]);
+    assert!(whole > 100.0, "{whole}");
+    // A band across all three letters, through the counters of P and A.
+    let band = ("sketch.rectangle.two_point", json!({"p0": [2, 15], "p1": [70, 18]}));
+    let crossed = cut(std::slice::from_ref(&band));
+    assert!((crossed - whole).abs() < 1e-6, "{crossed} against {whole} with nothing across");
+    // A hole of radius 0.5 in the foot of the L, beside the band and without it.
+    let hole = ("sketch.circle.center", json!({"center": [54, 6.1], "radius": 0.5}));
+    let want = whole - std::f64::consts::PI * 0.25;
+    for curves in [vec![hole.clone()], vec![band, hole]] {
+        let got = cut(&curves);
+        assert!((got - want).abs() < 1e-6, "{} curves: {got} against {want}", curves.len());
+    }
+}
+
 /// #9281: a number parameter in a text's words shows its value in the design's units
 /// (`number()` without the unit, with chosen decimals); a parameter edit rewrites the words
 /// and the cut follows in the same rebuild, also after a save; a rename reaches the words and
