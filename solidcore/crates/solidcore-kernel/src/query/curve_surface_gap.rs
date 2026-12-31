@@ -6591,7 +6591,9 @@ fn bisected_face_gap_bound(
 /// with its nearest points dropped in `domain`; with `exact_offset`, through
 /// [`NetSurface::of_exact`] where [`NetSurface::of`] gives no net. With `stopped_unenclosed`, a
 /// piece the depth or piece budget stops open with its bound past `over` (no end value past it)
-/// gives `None`, not infinite ([`curve_surface_gap_bound_within`]).
+/// gives `None`, not infinite ([`curve_surface_gap_bound_within`]). Where the bound is not within
+/// `enough` and an end of the curve lies on a side of the surface collapsed to a point, it is the
+/// smaller of those with that end as dropped and slid to its neighbour's parameter ([`slid_ends`]).
 ///
 /// # Errors
 ///
@@ -6704,9 +6706,11 @@ fn bisected_surface_gap_bound(
     let Some(net) = net else {
         return Ok(None);
     };
-    // (the bound of the curve data `cn` against the net `net`, with the pieces closing at
-    // `enough`; infinite past `over_limit`, paired with the UV box of all endpoints visited)
-    let run = |cn: &NurbsCurve,
+    // (the bound of the curve data `cn` against the net `net`, matched at the first cuts by
+    // `feet`, with the pieces closing at `enough`; infinite past `over_limit`, paired with the
+    // UV box of all endpoints visited)
+    let run = |feet: &[Point2],
+               cn: &NurbsCurve,
                net: &NetSurface,
                enough: f64,
                over_limit: f64,
@@ -6845,7 +6849,7 @@ fn bisected_surface_gap_bound(
         && target > 0.0
         && (net.far_from_origin || curve_is_far_from_origin(&cn))
     {
-        if let Some((b, used_box)) = run(&cn, &net, net_enough, target, true)? {
+        if let Some((b, used_box)) = run(&feet, &cn, &net, net_enough, target, true)? {
             if b.is_finite() && b <= target {
                 if let Some(bound) = with_surface_residual(b, used_box)? {
                     if bound.is_finite() && bound <= enough && bound <= over {
@@ -6855,23 +6859,42 @@ fn bisected_surface_gap_bound(
             }
         }
     }
-    let first = match run(&cn, &net, net_enough, over, false)? {
-        Some((b, used_box)) => with_surface_residual(b, used_box)?,
-        None => None,
+    let bound_over = |feet: &[Point2]| -> Result<Option<f64>> {
+        let first = match run(feet, &cn, &net, net_enough, over, false)? {
+            Some((b, used_box)) => with_surface_residual(b, used_box)?,
+            None => None,
+        };
+        if first.is_some_and(|g| g <= enough) {
+            return Ok(first);
+        }
+        recentred_retry(first, [enough, over], &cn, &net, |cn, net, moved_enough| {
+            let moved_net_enough = if to_surface > 0.0 {
+                (Ivl::from(moved_enough) - Ivl::from(to_surface)).lo
+            } else {
+                moved_enough
+            };
+            let Some((b, used_box)) = run(feet, cn, net, moved_net_enough, over, false)? else {
+                return Ok(None);
+            };
+            with_surface_residual(b, used_box)
+        })
     };
-    if first.is_some_and(|g| g <= enough) {
-        return Ok(first);
+    let gap = bound_over(&feet)?;
+    if gap.is_some_and(|g| g <= enough) {
+        return Ok(gap);
     }
-    recentred_retry(first, [enough, over], &cn, &net, |cn, net, moved_enough| {
-        let moved_net_enough = if to_surface > 0.0 {
-            (Ivl::from(moved_enough) - Ivl::from(to_surface)).lo
-        } else {
-            moved_enough
-        };
-        let Some((b, used_box)) = run(cn, net, moved_net_enough, over, false)? else {
-            return Ok(None);
-        };
-        with_surface_residual(b, used_box)
+    // An end on a side of the net collapsed to one point (a pole, a corner of a ball's patch) has
+    // every parameter of that side for its nearest point. The straight map from the one the drop
+    // took to its neighbour's runs across the net however short the piece is, so the second-order
+    // term stops shrinking with it, and a curve lying on its surface was bounded at the reach of
+    // the drop's choice (an end arc of a round, on the ball at a sharp corner, at 0.022 for
+    // rounding). The end slid to its neighbour's parameter is a witness as well: the smaller holds.
+    let Some(slid) = slid_ends(k, surface, &feet, floor)? else {
+        return Ok(gap);
+    };
+    Ok(match (gap, bound_over(&slid)?) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     })
 }
 
@@ -18617,6 +18640,25 @@ mod tests {
             ] {
                 let g = bound(&side);
                 assert!(g <= 2.0 * floor, "{name} (transposed {transposed}): {g:e}");
+                // asked only whether it is within `floor`, as the stitch does
+                let any = [f64::NEG_INFINITY, f64::INFINITY];
+                for within in [any, [2.0 * floor, 1000.0]] {
+                    let g = curve_face_gap_bound_within(
+                        &k,
+                        &brep,
+                        face,
+                        &bezier(&side),
+                        [0.0, 1.0],
+                        floor,
+                        within,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert!(
+                        g <= 2.0 * floor,
+                        "{name} (transposed {transposed}) within {within:?}: {g:e}"
+                    );
+                }
             }
             let d = 0.5;
             for (name, side) in [("a moved", a), ("a moved, reversed", rev(&a))] {

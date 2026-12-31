@@ -1,0 +1,1 @@
+blend: the ball at a corner whose patch has a side collapsed to a point meets its rounds at the tolerance asked, not at an edge tolerance of up to 0.02 mm, and is no longer refused by chance of the radius
