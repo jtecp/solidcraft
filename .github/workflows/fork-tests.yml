@@ -36,6 +36,10 @@ jobs:
             run: cd solidcore && cargo test --config 'profile.dev.opt-level=1' -p solidcore-ops --tests --no-fail-fast -- blend
           - name: Kernel, blend crate
             run: cd solidcore && cargo test --config 'profile.dev.opt-level=1' -p solidcore-blend --no-fail-fast
+          - name: Kernel, distances between curves and faces
+            run: cd solidcore && cargo test --config 'profile.dev.opt-level=1' --config 'profile.dev.debug=0' -p solidcore-kernel --lib --no-fail-fast -- curve_surface_gap
+          - name: Kernel, sharp corners through the adapter
+            run: cargo test --profile ci --config 'profile.ci.codegen-units=256' -p solidcraft-kernel-solidcore --lib --no-fail-fast -- fillet blend_wrong_way loft_blend draft
           - name: Kernel, chamfer tests
             run: cd solidcore && cargo test --config 'profile.dev.opt-level=1' --config 'profile.dev.debug=0' -p solidcore --test blend --no-fail-fast -- chamfer
           - name: Kernel, reference cases
