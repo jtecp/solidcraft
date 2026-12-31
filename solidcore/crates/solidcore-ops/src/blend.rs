@@ -8121,14 +8121,25 @@ fn blend_routes(
                 let note = crate::session::note();
                 let failed = crate::session::failed_so_far();
                 match crate::attempts::run_opt("ops.blend.ends_on_walls", || {
-                    ends_on_walls::blend_onto_walls(
+                    let made = ends_on_walls::blend_onto_walls(
                         body,
                         order,
                         edges,
                         (run_out, &each),
                         options.contract,
                         options.judge,
-                    )
+                    )?;
+                    if made.is_some() || in_turn == InTurn::Yes {
+                        return Ok(made);
+                    }
+                    let asked = Asked {
+                        order,
+                        edges,
+                        each: &each,
+                        edge_turns,
+                        split,
+                    };
+                    ends_on_walls::in_turns_onto_walls(body, asked, kind, options)
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {

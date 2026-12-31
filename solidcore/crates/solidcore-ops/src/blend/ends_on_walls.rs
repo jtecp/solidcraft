@@ -4,15 +4,19 @@
 //! the walls); this sweeps both and takes their common part off the part.
 
 use solidcore::blend::ends_on_walls::{plan, EndsOnWalls};
-use solidcore::blend::run_out::{RunOutKind, SectionPiece};
+use solidcore::blend::run_out::{same_volume, RunOutKind, SectionPiece};
 use solidcore::query::face::p1::point_on_face;
 
 use super::round_into_wall::{a3, curve, swept};
 use super::take_off::{mark_made, take_off};
+use super::{
+    in_turns, native_places, Asked, Blend, BlendOptions, LaterContact, TurnBuild, Turned, PICKED_ID,
+};
 use crate::body::{Body, Contract, FinishJudge};
 use crate::boolean::boolean;
+use crate::session::measure_body;
 use crate::sweep::Curve;
-use crate::{BooleanOp, Result};
+use crate::{BooleanOp, Error, Result};
 
 /// What the blend `p` takes off, its own face marked.
 ///
@@ -78,10 +82,108 @@ pub(super) fn blend_onto_walls(
     )
 }
 
+/// The blend of `kind` on several edges of which some end on more than one wall each ([`plan`],
+/// one edge at a time): the other edges first, together, then each of those, every one a blend
+/// of its own on what the earlier ones left ([`in_turns`]). The faces made. `None`, `body`
+/// untouched, where no edge ends so, where a turn is refused or takes away part of a later
+/// turn's edge, and where the blends meet: together they take less than each does alone.
+///
+/// # Errors
+/// The kernel's errors from the plans, the turns and the volumes; [`Error::ChangedMeanwhile`]
+/// where another call changed `body` while the blends were built.
+pub(super) fn in_turns_onto_walls(
+    body: &Body,
+    asked: Asked<'_>,
+    kind: Blend,
+    options: BlendOptions,
+) -> Result<Option<Vec<usize>>> {
+    let run_out = match kind {
+        Blend::Round => RunOutKind::Round,
+        Blend::Chamfer => RunOutKind::Chamfer,
+        _ => return Ok(None),
+    };
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+        split,
+    } = asked;
+    if edges.len() < 2 {
+        return Ok(None);
+    }
+    let Some(places) = native_places(body, order, edges)? else {
+        return Ok(None);
+    };
+    let onto_walls = measure_body("ends_on_walls", body, |k, b| {
+        let native = b.edge_list().to_vec();
+        let mut found = Vec::with_capacity(places.len());
+        for (place, size) in places.iter().zip(each) {
+            let Some(&e) = native.get(*place) else {
+                return Ok(Ok::<_, Error>(Vec::new()));
+            };
+            found.push(plan(k, b, &[e], run_out, &[*size])?.is_some());
+        }
+        Ok(Ok(found))
+    })??;
+    if !onto_walls.contains(&true) {
+        return Ok(None);
+    }
+    let mut last = 0;
+    let turn_of: Vec<Option<usize>> = onto_walls
+        .iter()
+        .map(|&walls| {
+            last += usize::from(walls);
+            Some(if walls { last } else { 0 })
+        })
+        .collect();
+    let first = usize::from(!onto_walls.contains(&false));
+    let turned = Turned {
+        places: &places,
+        turn_of: &turn_of,
+        build: TurnBuild::Blend {
+            kind,
+            each,
+            edge_turns,
+            options,
+            split,
+        },
+        caps: None,
+        whole: true,
+        strips: 0,
+        measured: false,
+        tag: PICKED_ID,
+        alone: true,
+        later_contact: LaterContact::Allow,
+    };
+    let sequence: Vec<usize> = (first..=last).collect();
+    let Some((out, made, seen)) = in_turns(body, turned, &sequence)? else {
+        return Ok(None);
+    };
+    let whole = body.volume(VOLUME_ACCURACY)?;
+    let mut apart = whole;
+    for turn in sequence {
+        let Some((one, ..)) = in_turns(body, turned, &[turn])? else {
+            return Ok(None);
+        };
+        apart -= whole - one.volume(VOLUME_ACCURACY)?;
+    }
+    if !same_volume(out.volume(VOLUME_ACCURACY)?, apart) {
+        return Ok(None);
+    }
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(made))
+}
+
+/// The accuracy [`in_turns_onto_walls`] measures the parts it compares to.
+const VOLUME_ACCURACY: f64 = 1e-12;
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blend::{blend, Blend, Corners};
+    use crate::blend::{blend, Corners};
     use crate::body::{make_box, make_cylinder};
 
     /// A 20 x 40 x 10 block with a 7 high rib ([`rib`]) on it, flush with its side at x = 0.
@@ -90,13 +192,14 @@ mod tests {
         boolean(block, rib(), BooleanOp::Union).unwrap().unwrap()
     }
 
-    /// The arc's centre and the slanted wall's end: the wall runs from (0, 15) along
-    /// (4, 3)/5 for 1.5 to (1.2, 15.9), where the arc of radius 1 starts square to it, about
-    /// (0.6, 16.7), and turns to (1.6, 16.7).
+    /// The arc's centre and the slanted wall's end: the wall runs from (0, 14.94) by 0.8 in y to
+    /// 1 in x to (1.2, 15.9), where the arc of radius 1 about (0.6, 16.7) starts by 0.75 to 1,
+    /// so not smoothly, and turns to (1.6, 16.7).
     const CENTRE: [f64; 2] = [0.6, 16.7];
     const CORNER: [f64; 2] = [1.2, 15.9];
+    const FOOT: f64 = 14.94;
 
-    /// The rib from y = 15, where its foot is the slanted wall and the arc, to y = 30.
+    /// The rib from its [`FOOT`], where its foot is the slanted wall and the arc, to y = 30.
     fn rib() -> Body {
         let line = |[a, b]: [f64; 2], [c, d]: [f64; 2]| Curve::Line {
             start: [a, b, 10.0],
@@ -105,7 +208,7 @@ mod tests {
         let [x, y] = CENTRE;
         let start = f64::atan2(CORNER[1] - y, CORNER[0] - x);
         let profile = [
-            line([0.0, 15.0], CORNER),
+            line([0.0, FOOT], CORNER),
             Curve::Arc {
                 center: [x, y, 10.0],
                 axis: [0.0, 0.0, 1.0],
@@ -116,7 +219,7 @@ mod tests {
             },
             line([x + 1.0, y], [x + 1.0, 30.0]),
             line([x + 1.0, 30.0], [0.0, 30.0]),
-            line([0.0, 30.0], [0.0, 15.0]),
+            line([0.0, 30.0], [0.0, FOOT]),
         ];
         swept(&profile, solidcore::Vec3::new(0.0, 0.0, 1.0), 7.0).unwrap()
     }
@@ -130,7 +233,7 @@ mod tests {
     /// Where the rib's foot is at `x`.
     fn foot(x: f64) -> f64 {
         if x <= CORNER[0] {
-            15.0 + 0.75 * x
+            FOOT + 0.8 * x
         } else {
             CENTRE[1] - (1.0 - (x - CENTRE[0]).powi(2)).sqrt()
         }
@@ -192,10 +295,6 @@ mod tests {
             let took = before - body.volume(1e-10).unwrap();
             assert!((took - want).abs() < 1e-6, "{kind:?}: {took}, not {want}");
         }
-        // the refusal it stands in for: the executives end a chamfer on one wall
-        let body = part();
-        let edges = picked(&body);
-        blend(&body, Blend::Chamfer, &edges, &[1.5], &[], Corners::Filled).unwrap();
     }
 
     /// A hole in the band, a rib with one wall there, and an edge with no rib are not taken.
@@ -213,6 +312,28 @@ mod tests {
             let kind = (RunOutKind::Chamfer, &[size][..]);
             let made = blend_onto_walls(&body, None, &edges, kind, Contract::Closed, None).unwrap();
             assert!(made.is_none(), "{what}");
+        }
+    }
+
+    /// The rib's edge alone through [`blend`], whose executives end a chamfer on one wall and
+    /// refuse this one, and with the block's far edge, x = 20, in the same call: that takes its
+    /// own bar, 40 long and 1.5 square halved, 45, beside what the edge at the rib takes. Each
+    /// makes one face.
+    #[test]
+    fn a_blend_onto_two_walls_goes_alone_and_with_one_that_has_none() {
+        let rib = volume(1.5, |x| 1.5 - x);
+        let at = [[0.0, 7.0, 10.0], [20.0, 20.0, 10.0]];
+        for (at, want) in [(&at[..1], rib), (&at[..], rib + 45.0)] {
+            let body = part();
+            let before = body.volume(1e-10).unwrap();
+            let edges = crate::pick::edges(&body, at, 1e-3).unwrap().unwrap();
+            let kind = Blend::Chamfer;
+            let made = blend(&body, kind, &edges, &[1.5], &[], Corners::Filled)
+                .unwrap()
+                .made;
+            assert_eq!(made.len(), at.len());
+            let took = before - body.volume(1e-10).unwrap();
+            assert!((took - want).abs() < 1e-6, "{took}, not {want}");
         }
     }
 }
