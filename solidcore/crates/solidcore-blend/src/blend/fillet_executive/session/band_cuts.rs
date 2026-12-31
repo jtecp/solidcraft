@@ -651,7 +651,9 @@ pub(crate) struct NextRound<'a> {
 
 /// The round `id` of `solvers`, on `edge`, and the rounds it runs on into at the edge's ends
 /// ([`NextRound`]): those on an edge that goes on smoothly from it, with a constant ball of the
-/// same radius and the same kind of section. `None` where `id` is no solver of these.
+/// same radius. A chamfer has none: its band is the chord between the feet, and where it finds no
+/// room on its own faces it is refused naming the size that fits (#21937). `None` where `id` is no
+/// solver of these.
 ///
 /// # Errors
 /// Those of the topology walks, the tangents and the radius laws.
@@ -709,12 +711,12 @@ pub(crate) fn with_next_rounds<'a>(
         return Ok(None);
     };
     let mut next = Vec::new();
-    if !others.is_empty() && rolls_a_ball(current) == (true, false) {
+    if !others.is_empty() && rolls_a_ball(current) == (true, false) && !is_chord(current) {
         let probe = TsectPnt::new();
         let own = ball_law(k, current, &probe)?.r[0];
         for (solver, on) in others {
             if rolls_a_ball(solver) != (true, false)
-                || is_chord(solver) != is_chord(current)
+                || is_chord(solver)
                 || solver.base().surface(0)?.is_none()
                 || solver.base().surface(1)?.is_none()
                 || ball_law(k, solver, &probe)?.r[0].to_bits() != own.to_bits()
