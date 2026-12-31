@@ -43,7 +43,7 @@ jobs:
           - name: Configurations and fillets in the engine
             run: cargo test --profile ci --config 'profile.ci.codegen-units=256' -p solidcraft-engine --lib --no-fail-fast -- config fillet blend chamfer extent slanted extrude sketch_face
           - name: Profile picks and chamfers in the engine
-            run: cargo test --profile ci --config 'profile.ci.codegen-units=256' -p solidcraft-engine --test integration --test chamfer_no_size_builds --no-fail-fast -- profile_ chamfer
+            run: cargo test --profile ci --config 'profile.ci.codegen-units=256' -p solidcraft-engine --test integration --no-fail-fast -- profile_ chamfer
           - name: Lints
             run: cargo fmt --all --check && cargo clippy --profile ci -p solidcraft-doc -p solidcraft-io -p solidcraft-engine --all-targets -- -D warnings
     steps:
