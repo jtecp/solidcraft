@@ -13,6 +13,8 @@
 //! | `meet` (private)          | none     |
 //! | `Leaving` (private)       | none     |
 //! | `leaving` (private)       | none     |
+//! | `beside` (private)        | none     |
+//! | `mitre_through` (private) | none     |
 //!
 //! A Mitre turn's edge runs from X, where the two rounds' rails cross on the face they
 //! share, to S on the side edge between their other faces. Both rounds are tangent to the
@@ -166,6 +168,58 @@ fn meet(
     Ok(None)
 }
 
+/// The station of two rounds that lie on each other within `tol` beside their mitre: the first
+/// one's point at `u[0]` along, and the second one's nearest to it, from the guess `u[1]`, both
+/// at the parameters `v` across. `None` where the second round has none there or the two points
+/// stand half of `tol` or more apart.
+///
+/// Where a line runs into an arc at a kink `a` just too large for one shared section (some
+/// 1e-5 radians), the two rails do not cross at an angle: the arc's rail turns away from the
+/// line's a distance `a r` past the vertex, so they touch there, and rounding of the profile's
+/// points (some 1e-9) decides whether they meet at all ([`meet`] finds no crossing then). But
+/// over that distance the two rounds stand only its square over their radii apart, so every
+/// curve from X to S on the one is on the other as well, and closes both.
+fn beside(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    v: [f64; 2],
+    u: [f64; 2],
+    tol: f64,
+) -> Result<Option<Station>> {
+    let flags = EvaluateFlags {
+        u_side: Side::Left,
+        v_side: Side::Left,
+        only_upper_half: true,
+        non_zero_tangents: false,
+    };
+    let [s1, s2] = surfaces;
+    let first = Point2::new(u[0], v[0]);
+    let q1 = s1.evaluate_point(k, first)?;
+    let mut second = Point2::new(u[1], v[1]);
+    for _ in 0..STEPS {
+        k.check_cancelled(OP)?;
+        let d2 = s2.evaluate(k, second, 1, 1, flags)?;
+        let at = |i: usize| d2.get(i).and_then(|row| row.first()).copied();
+        let (Some(q2), Some(b)) = (at(0), at(1)) else {
+            return Ok(None);
+        };
+        let bb = b.dot(b);
+        if bb <= 0.0 {
+            return Ok(None);
+        }
+        let step = (q1 - q2).dot(b) / bb;
+        second.x += step;
+        if step.abs() <= 4.0 * EFF_ZERO * (1.0 + second.x.abs()) {
+            break;
+        }
+    }
+    let q2 = s2.evaluate_point(k, second)?;
+    Ok((q1.distance(q2) < 0.5 * tol).then_some(Station {
+        point: (q1 + q2) * 0.5,
+        uv: [first, second],
+    }))
+}
+
 /// How the mitre leaves a station ([`leaving`]): the rate of its point and those of its
 /// parameters on the two rounds (`z` unused).
 #[derive(Clone, Copy)]
@@ -177,12 +231,14 @@ struct Leaving {
 /// How the mitre leaves a station: the rates of its point and of its parameters on the two
 /// rounds, where the parameters across run at the rates `dv`. From `S1(u1, v1) = S2(u2, v2)`
 /// along the mitre, `dS1/du u1' - dS2/du u2' = dS2/dv v2' - dS1/dv v1'`, the equations
-/// [`meet`] solves for its step. `None` where the directions along are parallel.
+/// [`meet`] solves for its step. `None` where the directions along are parallel. With `along`,
+/// the first round's parameter along runs at that rate and the second's follows it ([`beside`]).
 fn leaving(
     k: &Kernel,
     surfaces: [&Surface; 2],
     station: &Station,
     dv: [f64; 2],
+    along: Option<f64>,
 ) -> Result<Option<Leaving>> {
     let flags = EvaluateFlags {
         u_side: Side::Left,
@@ -200,6 +256,15 @@ fn leaving(
     else {
         return Ok(None);
     };
+    let made = |du: [f64; 2]| Leaving {
+        point: a * du[0] + a_across * dv[0],
+        uv: [Vec3::new(du[0], dv[0], 0.0), Vec3::new(du[1], dv[1], 0.0)],
+    };
+    if let Some(du) = along {
+        // the second round's point follows the first's: `b du2 = a du + dS1/dv v1' - dS2/dv v2'`
+        let rate = a * du + a_across * dv[0] - b_across * dv[1];
+        return Ok(Some(made([du, rate.dot(b) / b.dot(b)])));
+    }
     let q = b_across * dv[1] - a_across * dv[0];
     let (aa, ab, bb) = (a.dot(a), a.dot(b), b.dot(b));
     let det = aa * bb - ab * ab;
@@ -208,10 +273,7 @@ fn leaving(
     }
     let (qa, qb) = (q.dot(a), q.dot(b));
     let du = [(bb * qa - ab * qb) / det, (ab * qa - aa * qb) / det];
-    Ok(Some(Leaving {
-        point: a * du[0] + a_across * dv[0],
-        uv: [Vec3::new(du[0], dv[0], 0.0), Vec3::new(du[1], dv[1], 0.0)],
-    }))
+    Ok(Some(made(du)))
 }
 
 const OP: &str = "blend::blend_corner::section_mitre::section_mitre_curve";
@@ -461,6 +523,159 @@ pub fn section_pair(k: &Kernel, pseudo: &FilletBrep, mitre: EdgeId) -> Result<Op
     }))
 }
 
+/// The mitre's ends as [`mitre_through`] takes them: the two rounds' parameters at X and at S,
+/// the two points, whether the edge runs from S, how closely two points of one station agree
+/// and the corner's tolerance.
+struct MitreEnds {
+    at_x: [Point2; 2],
+    at_s: [Point2; 2],
+    points: [Point3; 2],
+    from_s: bool,
+    agree: f64,
+    tol: f64,
+}
+
+/// The mitre's curve and its two trims through its stations, proved on both rounds, with the
+/// stations at X and S. Its stations are the rounds' crossings ([`meet`]), or, with `straight`,
+/// the points of the straight run from X to S in the first round's parameters ([`beside`]). `None`
+/// where a station is not found.
+///
+/// # Errors
+///
+/// [`refused`] where the stations at X and S are off them or the mitre is not proved; those of
+/// the evaluations and the fits.
+fn mitre_through(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    ends: &MitreEnds,
+    straight: bool,
+) -> Result<Option<(Curve, [Curve; 2], Station, Station)>> {
+    let &MitreEnds {
+        at_x,
+        at_s,
+        points: [x_pnt, s_pnt],
+        from_s,
+        agree,
+        tol,
+    } = ends;
+    let [x0, x1] = at_x;
+    let [s0, s1] = at_s;
+    // the station at t: 0 at X, 1 at S, the rounds' parameters across running together
+    let station = |t: f64, guess: [f64; 2]| {
+        let v = [x0.y + t * (s0.y - x0.y), x1.y + t * (s1.y - x1.y)];
+        if straight {
+            let u = [x0.x + t * (s0.x - x0.x), x1.x + t * (s1.x - x1.x)];
+            return beside(k, surfaces, v, u, tol);
+        }
+        meet(k, surfaces, v, guess, agree)
+    };
+    let between = |t: f64, a: &Station, b: &Station, ta: f64, tb: f64| {
+        let w = (t - ta) / (tb - ta);
+        [
+            a.uv[0].x + w * (b.uv[0].x - a.uv[0].x),
+            a.uv[1].x + w * (b.uv[1].x - a.uv[1].x),
+        ]
+    };
+    let (Some(first), Some(last)) = (station(0.0, [x0.x, x1.x])?, station(1.0, [s0.x, s1.x])?)
+    else {
+        return Ok(None);
+    };
+    if first.point.distance(x_pnt) > tol || last.point.distance(s_pnt) > tol {
+        return Err(refused(NO_ENDS));
+    }
+
+    // how the mitre leaves its two ends, as the edge runs (from S, against t)
+    let dv = [s0.y - x0.y, s1.y - x1.y];
+    let along = straight.then_some(s0.x - x0.x);
+    let (Some(at_first), Some(at_last)) = (
+        leaving(k, surfaces, &first, dv, along)?,
+        leaving(k, surfaces, &last, dv, along)?,
+    ) else {
+        return Ok(None);
+    };
+    let ends = |pick: &dyn Fn(&Leaving) -> Vec3| {
+        if from_s {
+            [pick(&at_last) * -1.0, pick(&at_first) * -1.0]
+        } else {
+            [pick(&at_first), pick(&at_last)]
+        }
+    };
+
+    // the stations, doubled until the curves through them are proved on both rounds
+    let mut count = 8;
+    loop {
+        let mut stations = vec![first];
+        for ii in 1..count {
+            let t = ii as f64 / count as f64;
+            let prev = stations.last().copied().unwrap_or(first);
+            let guess = between(t, &prev, &last, (ii - 1) as f64 / count as f64, 1.0);
+            let Some(found) = station(t, guess)? else {
+                return Ok(None);
+            };
+            stations.push(found);
+        }
+        stations.push(last);
+        // along the edge: from its start
+        let ordered: Vec<(f64, Station)> = stations
+            .iter()
+            .enumerate()
+            .map(|(ii, st)| (ii as f64 / count as f64, *st))
+            .collect();
+        let ordered: Vec<(f64, Station)> = if from_s {
+            ordered
+                .into_iter()
+                .rev()
+                .map(|(t, st)| (1.0 - t, st))
+                .collect()
+        } else {
+            ordered
+        };
+        let through = |pick: &dyn Fn(&Station) -> Point3,
+                       ends: [Vec3; 2],
+                       dim: u64|
+         -> Result<BSplineCurve> {
+            let (params, points): (Vec<f64>, Vec<Point3>) =
+                ordered.iter().map(|(t, st)| (*t, pick(st))).unzip();
+            BSplineCurve::create_interpolating_curve_with_params(
+                ParamMethod::ChordLength,
+                dim,
+                3,
+                &points,
+                &ends,
+                None,
+                false,
+                Some(&params),
+            )
+        };
+        let curve = Curve::from(through(&|st| st.point, ends(&|at| at.point), 3)?);
+        let mut trims = Vec::with_capacity(2);
+        for (ii, surface) in surfaces.into_iter().enumerate() {
+            let mut trim = through(
+                &|st| {
+                    let uv = st.uv.get(ii).copied().unwrap_or_default();
+                    Point3::new(uv.x, uv.y, 0.0)
+                },
+                ends(&|at| at.uv.get(ii).copied().unwrap_or_default()),
+                2,
+            )?;
+            held_in_domain(&mut trim, &surface.natural_uv_domain_with_nurb(k)?)?;
+            let trim = Curve::from(trim);
+            let ivl = curve.natural_interval();
+            if proved_trim_gap(k, surface, &trim, &curve, ivl, tol)?.is_none() {
+                break;
+            }
+            trims.push(trim);
+        }
+        if let Ok(both) = <[Curve; 2]>::try_from(trims) {
+            return Ok(Some((curve, both, first, last)));
+        }
+        if count >= MOST {
+            return Err(refused(NOT_PROVED));
+        }
+        count *= 2;
+    }
+}
+
 /// The mitre `mitre` of `corner` between the two rounds of `pair` ([`section_pair`]), built
 /// section by section and proved (module docs): the edge's curve through the stations, its
 /// trims on both rounds, and X and S at the end stations.
@@ -537,116 +752,19 @@ pub fn section_mitre_curve(
             *s_slot = s_uv;
         }
     }
-    let [x0, x1] = at_x;
-    let [s0, s1] = at_s;
-    // the station at t: 0 at X, 1 at S, the rounds' parameters across running together
-    let station = |t: f64, guess: [f64; 2]| {
-        let v = [x0.y + t * (s0.y - x0.y), x1.y + t * (s1.y - x1.y)];
-        meet(k, surfaces, v, guess, agree)
+    let ends = MitreEnds {
+        at_x,
+        at_s,
+        points: [x_pnt, s_pnt],
+        from_s,
+        agree,
+        tol,
     };
-    let between = |t: f64, a: &Station, b: &Station, ta: f64, tb: f64| {
-        let w = (t - ta) / (tb - ta);
-        [
-            a.uv[0].x + w * (b.uv[0].x - a.uv[0].x),
-            a.uv[1].x + w * (b.uv[1].x - a.uv[1].x),
-        ]
-    };
-    let (Some(first), Some(last)) = (station(0.0, [x0.x, x1.x])?, station(1.0, [s0.x, s1.x])?)
-    else {
-        return Err(refused(NO_STATION));
-    };
-    if first.point.distance(x_pnt) > tol || last.point.distance(s_pnt) > tol {
-        return Err(refused(NO_ENDS));
-    }
-
-    // how the mitre leaves its two ends, as the edge runs (from S, against t)
-    let dv = [s0.y - x0.y, s1.y - x1.y];
-    let (Some(at_first), Some(at_last)) = (
-        leaving(k, surfaces, &first, dv)?,
-        leaving(k, surfaces, &last, dv)?,
-    ) else {
-        return Err(refused(NO_STATION));
-    };
-    let ends = |pick: &dyn Fn(&Leaving) -> Vec3| {
-        if from_s {
-            [pick(&at_last) * -1.0, pick(&at_first) * -1.0]
-        } else {
-            [pick(&at_first), pick(&at_last)]
-        }
-    };
-
-    // the stations, doubled until the curves through them are proved on both rounds
-    let mut count = 8;
-    let (curve, uvs) = loop {
-        let mut stations = vec![first];
-        for ii in 1..count {
-            let t = ii as f64 / count as f64;
-            let prev = stations.last().copied().unwrap_or(first);
-            let guess = between(t, &prev, &last, (ii - 1) as f64 / count as f64, 1.0);
-            let Some(found) = station(t, guess)? else {
-                return Err(refused(NO_STATION));
-            };
-            stations.push(found);
-        }
-        stations.push(last);
-        // along the edge: from its start
-        let ordered: Vec<(f64, Station)> = stations
-            .iter()
-            .enumerate()
-            .map(|(ii, st)| (ii as f64 / count as f64, *st))
-            .collect();
-        let ordered: Vec<(f64, Station)> = if from_s {
-            ordered
-                .into_iter()
-                .rev()
-                .map(|(t, st)| (1.0 - t, st))
-                .collect()
-        } else {
-            ordered
-        };
-        let through = |pick: &dyn Fn(&Station) -> Point3,
-                       ends: [Vec3; 2],
-                       dim: u64|
-         -> Result<BSplineCurve> {
-            let (params, points): (Vec<f64>, Vec<Point3>) =
-                ordered.iter().map(|(t, st)| (*t, pick(st))).unzip();
-            BSplineCurve::create_interpolating_curve_with_params(
-                ParamMethod::ChordLength,
-                dim,
-                3,
-                &points,
-                &ends,
-                None,
-                false,
-                Some(&params),
-            )
-        };
-        let curve = Curve::from(through(&|st| st.point, ends(&|at| at.point), 3)?);
-        let mut trims = Vec::with_capacity(2);
-        for (ii, surface) in surfaces.into_iter().enumerate() {
-            let mut trim = through(
-                &|st| {
-                    let uv = st.uv.get(ii).copied().unwrap_or_default();
-                    Point3::new(uv.x, uv.y, 0.0)
-                },
-                ends(&|at| at.uv.get(ii).copied().unwrap_or_default()),
-                2,
-            )?;
-            held_in_domain(&mut trim, &surface.natural_uv_domain_with_nurb(k)?)?;
-            let trim = Curve::from(trim);
-            let ivl = curve.natural_interval();
-            if proved_trim_gap(k, surface, &trim, &curve, ivl, tol)?.is_none() {
-                break;
-            }
-            trims.push(trim);
-        }
-        if let Ok(both) = <[Curve; 2]>::try_from(trims) {
-            break (curve, both);
-        }
-        if count >= MOST {
-            return Err(refused(NOT_PROVED));
-        }
-        count *= 2;
+    // where the rounds do not cross at a station though they are one surface within the
+    // tolerance beside the mitre, it runs straight from X to S on the first (`beside`)
+    let (curve, uvs, first, last) = match mitre_through(k, surfaces, &ends, false)? {
+        Some(made) => made,
+        None => mitre_through(k, surfaces, &ends, true)?.ok_or_else(|| refused(NO_STATION))?,
     };
 
     // S's place on the side edge, as the exact mitre notes it

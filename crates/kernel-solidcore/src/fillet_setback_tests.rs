@@ -1,4 +1,4 @@
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::*;
@@ -245,6 +245,56 @@ fn a_sharp_corner_rounds_at_every_radius() {
                 // the six flats, the three rounds and the ball
                 assert_eq!(m.faces, 10, "{what}");
             }
+        }
+    }
+}
+
+/// A flat side running into a quarter arc with a kink of k = 0.0027° to 0.057°, as a sketch leaves
+/// where a line is drawn onto an arc without a tangent constraint. The rounds of the two walls
+/// cross beside the kink at an angle of about k, and next to the vertical the crossing is so flat
+/// that no crossing point could be told from a touch: the mitre between them was refused.
+///
+/// The outline is (0, 0), (2, 0), (2, 7.6), the arc of radius 0.9 round
+/// (2 - 0.9 cos k, 7.6 + 0.9 sin k), which starts at the angle -k and ends level, and (0, top),
+/// top = 8.5 + 0.9 sin k. The volume taken off, by hand, from the level sections: at the depth q
+/// under the top the outline is inset by s = r - sqrt(r² - (r - q)²), which takes s per length of
+/// it, less s² at each of the three square corners and s² (π/2 + k)/2 on the arc, and more
+/// s² tan(k/2) at the kink. Over q from 0 to r, s and s² integrate to r² (1 - π/4) and
+/// r³ (5/3 - π/2).
+#[test]
+fn a_side_with_a_hairline_kink_into_an_arc_rounds() {
+    let pi = std::f64::consts::PI;
+    let (height, arc) = (2.5, 0.9);
+    for k in [4.7e-5f64, 2e-4, 1e-3] {
+        let center = Vec2::new(2.0 - arc * k.cos(), 7.6 + arc * k.sin());
+        let top = center.y + arc;
+        let (o, a, b) = (Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(2.0, 7.6));
+        let (c, d) = (Vec2::new(center.x, top), Vec2::new(0.0, top));
+        let outer = Loop2 {
+            segs: vec![
+                Seg2::Line { a: o, b: a },
+                Seg2::Line { a, b },
+                Seg2::Arc { center, radius: arc, start: -k, sweep: pi / 2.0 + k },
+                Seg2::Line { a: c, b: d },
+                Seg2::Line { a: d, b: o },
+            ],
+        };
+        let sharp = extrude(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], 0.0, height).unwrap().remove(0);
+        let on_arc = Vec3::new(center.x + arc * 0.7f64.cos(), center.y + arc * 0.7f64.sin(), height);
+        let edges =
+            [Vec3::new(1.0, 0.0, height), Vec3::new(2.0, 3.8, height), on_arc, Vec3::new(c.x / 2.0, top, height), Vec3::new(0.0, top / 2.0, height)];
+        let around = 2.0 + 7.6 + arc * (pi / 2.0 + k) + c.x + top;
+        let whole = measure(&sharp).unwrap().volume;
+        for r in [0.3, 0.45, 0.6] {
+            let what = format!("kink {k}, radius {r}");
+            let out = fillet(&sharp, &edges, r).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(out.validity().is_empty(), "{what}: {:?}", out.validity());
+            let turned = 3.0 + (pi / 2.0 + k) / 2.0 - (k / 2.0).tan();
+            let off = around * r * r * (1.0 - pi / 4.0) - turned * r.powi(3) * (5.0 / 3.0 - pi / 2.0);
+            let m = measure(&out).unwrap();
+            assert!((m.volume - (whole - off)).abs() < 1e-6, "{what}: {} against {}", m.volume, whole - off);
+            // the five walls, the top, the foot and the five rounds
+            assert_eq!(m.faces, 12, "{what}");
         }
     }
 }
