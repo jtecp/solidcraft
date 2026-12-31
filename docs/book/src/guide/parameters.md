@@ -150,7 +150,8 @@ A text parameter (unit `text`) holds a text, such as a part number. When its exp
 parameter and also has a text in quotes or a `number()` in it, the text parameter is built from
 that expression and follows it. With a count `k` of 5, `"STRIP-" + k` reads `STRIP-5`, and so does
 `'STRIP-' + number(k, 0)`. This is the language a sketch text's words use: `+` joins quoted texts
-and parameters, and `number(value, decimals)` shows a number without its unit. `number()` takes
+and parameters, and `number(value, decimals)` shows a number without its unit. A third number is
+the fewest digits before the decimal point: with `k` at 5, `number(k, 0, 3)` is `005`. `number()` takes
 an expression too, so `'STRIP-' + number(if(gt(k, 9), k, 0), 0)` works. The Parameters list shows
 the expression and the text it reads now, a rename follows into the expression, and a parameter
 it reads can't be deleted. Any other text, a bare name such as `k` included, stays the text as

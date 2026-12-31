@@ -7,7 +7,8 @@
 //! The words can show a number parameter's value too (#9281): `'Width: ' + Width` reads
 //! `Width: 85 mm`, a length in the design's units, an angle in degrees (`30°`), or a mass in
 //! kilograms, up to three decimals without trailing zeros. `number(Width)` is the number alone (`85`) and
-//! `number(Width, 2)` gives it two decimals (`85.00`).
+//! `number(Width, 2)` gives it two decimals (`85.00`); a third number is the fewest digits before
+//! the decimal point, filled up with zeros: `number(Version, 0, 3)` is `065`.
 //!
 //! A text parameter can be built the same way (#26038): typed as a words expression that reads a
 //! parameter and quotes its texts or shows a number with `number()` (`'STRIP-' + number(k, 0)`),
@@ -144,11 +145,13 @@ impl<'a> TextLookup<'a> {
 enum Term {
     Text(String),
     Name(String),
-    /// `number(name)` or `number(name, decimals)`, with the name's byte range.
+    /// `number(name)`, `number(name, decimals)` or `number(name, decimals, digits)`, with the
+    /// name's byte range.
     Number {
         name: String,
         at: (usize, usize),
         decimals: Option<u8>,
+        digits: usize,
     },
     /// `number(expression, decimals)`: a number expression (`max(a, 2 mm) / (1 mm)`), with the
     /// expression's byte range.
@@ -156,6 +159,7 @@ enum Term {
         expr: String,
         at: (usize, usize),
         decimals: Option<u8>,
+        digits: usize,
     },
 }
 
@@ -173,6 +177,9 @@ const NUMBER: &str = "number";
 
 /// Most decimals `number(name, decimals)` takes.
 const MAX_DECIMALS: u8 = 8;
+
+/// Most digits `number(name, decimals, digits)` fills up to: those of the largest number a text shows.
+const MAX_DIGITS: u8 = 13;
 
 /// The terms of a words expression with their byte ranges: quoted texts (single or double
 /// quotes, a quote doubled inside stands for one) and parameter names, joined by `+`.
@@ -262,7 +269,12 @@ fn skip_blanks(cs: &[(usize, char)], mut i: usize) -> usize {
 /// its decimals, then `)`; the term and where it ends.
 fn number_call(s: &str, cs: &[(usize, char)], i: usize) -> Result<(Term, usize)> {
     let at = |i: usize| cs.get(i).map_or(s.len(), |x| x.0);
-    let usage = || DocError::Expr("number() takes a number parameter or expression and, if wanted, its decimals: number(Width, 2)".into());
+    let usage = || {
+        DocError::Expr(
+            "number() takes a number parameter or expression and, if wanted, its decimals and fewest digits: number(Width, 2), number(Count, 0, 3)"
+                .into(),
+        )
+    };
     // The argument runs to the first comma or closing bracket outside any brackets.
     let mut depth = 0usize;
     let mut end = i;
@@ -290,27 +302,41 @@ fn number_call(s: &str, cs: &[(usize, char)], i: usize) -> Result<(Term, usize)>
     }
     let arg = s.get(at(first)..at(last)).unwrap_or_default().to_string();
     let mut i = end;
-    let mut decimals = None;
-    if cs.get(i).is_some_and(|x| x.1 == ',') {
+    // The whole number after the comma at `i`, and where the call goes on.
+    let whole = |i: usize| -> Result<(u8, usize)> {
         let from = skip_blanks(cs, i + 1);
         let mut to = from;
         while cs.get(to).is_some_and(|x| x.1.is_ascii_digit()) {
             to += 1;
         }
         let digits = s.get(at(from)..at(to)).unwrap_or_default();
-        let n: u8 = digits.parse().map_err(|_| usage())?;
+        Ok((digits.parse().map_err(|_| usage())?, skip_blanks(cs, to)))
+    };
+    let comma = |i: usize| cs.get(i).is_some_and(|x| x.1 == ',');
+    let mut decimals = None;
+    let mut digits = 0;
+    if comma(i) {
+        let (n, next) = whole(i)?;
         if n > MAX_DECIMALS {
             return Err(DocError::Expr(format!("number() shows at most {MAX_DECIMALS} decimals")));
         }
         decimals = Some(n);
-        i = skip_blanks(cs, to);
+        i = next;
+        if comma(i) {
+            let (n, next) = whole(i)?;
+            if n > MAX_DIGITS {
+                return Err(DocError::Expr(format!("number() fills up to at most {MAX_DIGITS} digits")));
+            }
+            digits = usize::from(n);
+            i = next;
+        }
     }
     if !cs.get(i).is_some_and(|x| x.1 == ')') {
         return Err(usage());
     }
     let bare = !crate::expr::CONSTANTS.contains(&arg.as_str()) && crate::expr::parameter_path(&arg);
     let at = (at(first), at(last));
-    let term = if bare { Term::Number { name: arg, at, decimals } } else { Term::NumberExpr { expr: arg, at, decimals } };
+    let term = if bare { Term::Number { name: arg, at, decimals, digits } } else { Term::NumberExpr { expr: arg, at, decimals, digits } };
     Ok((term, i + 1))
 }
 
@@ -353,6 +379,13 @@ pub fn show_number(v: Value, units: &str, show: Show) -> Result<String> {
         (Show::Named, "°") => format!("{digits}°"),
         (Show::Named, unit) => format!("{digits} {unit}"),
     })
+}
+
+/// A number as shown, filled up with zeros in front to `digits` digits before the decimal point.
+fn filled(shown: &str, digits: usize) -> String {
+    let (sign, number) = shown.strip_prefix('-').map_or(("", shown), |rest| ("-", rest));
+    let whole = number.find('.').unwrap_or(number.len());
+    format!("{sign}{}{number}", "0".repeat(digits.saturating_sub(whole)))
 }
 
 /// The parameters a words expression names (none when it does not parse).
@@ -412,8 +445,8 @@ pub fn eval_with_numbers(s: &str, lookup: &dyn Fn(&str, Show) -> Result<String>,
         match t {
             Term::Text(text) => out.push_str(&text),
             Term::Name(n) => out.push_str(&lookup(&n, Show::Named)?),
-            Term::Number { name, decimals, .. } => out.push_str(&lookup(&name, Show::Number(decimals))?),
-            Term::NumberExpr { expr, decimals, .. } => out.push_str(&numbers(&expr, Show::Number(decimals))?),
+            Term::Number { name, decimals, digits, .. } => out.push_str(&filled(&lookup(&name, Show::Number(decimals))?, digits)),
+            Term::NumberExpr { expr, decimals, digits, .. } => out.push_str(&filled(&numbers(&expr, Show::Number(decimals))?, digits)),
         }
         if out.len() > MAX_LEN {
             return Err(DocError::Expr("the text is too long".into()));
@@ -639,6 +672,12 @@ mod tests {
         assert_eq!(eval("Tilt + ' / ' + Count", &look).unwrap(), "30° / 4");
         assert_eq!(eval("number(Width) + 'x' + number( Width , 2 )", &look).unwrap(), "85x85.00");
         assert_eq!(eval("number(Tilt, 1)", &look).unwrap(), "30.0");
+        // Filled up with zeros to three digits before the decimal point, and never cut to them.
+        assert_eq!(eval("number(Count, 0, 3) + ' ' + number(Width, 1 , 3) + ' ' + number(Width, 0, 1)", &look).unwrap(), "004 085.0 85");
+        assert_eq!((filled("-4.5", 3).as_str(), filled("1204", 3).as_str()), ("-004.5", "1204"));
+        for bad in ["number(Count, 0, 14)", "number(Count, 0,)", "number(Count, 0, 3, 1)", "number(Count, , 3)"] {
+            assert!(eval(bad, &look).is_err(), "{bad}");
+        }
         for bad in ["number(Width", "number()", "number(Width, x)", "number(Width, 9)", "number(Width 2)", "Area", "number('a')"] {
             assert!(eval(bad, &look).is_err(), "{bad}");
         }
