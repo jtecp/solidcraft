@@ -752,23 +752,40 @@ fn model_xml_placed(
     x
 }
 
-/// The filament each object prints with: the distinct body colours numbered from 1, in the order
-/// the objects are written. An object with no colour counts as a colour of its own, and a copy has
-/// the filament of the mesh it places. `None` when one filament prints every object, or when there
-/// are more colours than [`MAX_FILAMENTS`]: a slicer is then left to its own choice.
+/// The filament each object prints with: the distinct body colours numbered from 1, the colour of
+/// the most material first, so a small inlay or lettering has the same number whichever is written
+/// first. Colours of equal volume, and bodies whose mesh is open, keep the order the objects are
+/// written in. An object with no colour counts as a colour of its own, and a copy has the filament
+/// of the mesh it places. `None` when one filament prints every object, or when there are more
+/// colours than [`MAX_FILAMENTS`]: a slicer is then left to its own choice.
 fn filaments(objects: &[MeshObject], copies: &BTreeMap<usize, MeshCopy>) -> Option<Vec<usize>> {
-    let mut colours: Vec<Option<[u8; 3]>> = Vec::new();
-    let mut out = Vec::with_capacity(objects.len());
+    // Each colour with the volume that prints in it, and each object's place in that list.
+    let mut colours: Vec<(Option<[u8; 3]>, f64)> = Vec::new();
+    let mut places = Vec::with_capacity(objects.len());
+    let mut volumes: BTreeMap<usize, f64> = BTreeMap::new();
     for k in 0..objects.len() {
-        let o = objects.get(copies.get(&k).map_or(k, |c| c.of))?;
+        let mesh = copies.get(&k).map_or(k, |c| c.of);
+        let o = objects.get(mesh)?;
+        let volume =
+            *volumes.entry(mesh).or_insert_with(|| cad_geom::mass::closed_surface_volume(&o.positions, &o.triangles).map_or(0.0, |(v, _)| v.abs()));
         let colour = o.color.map(|c| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
-        let at = colours.iter().position(|c| *c == colour).unwrap_or_else(|| {
-            colours.push(colour);
-            colours.len() - 1
-        });
-        out.push(at + 1);
+        match colours.iter_mut().enumerate().find(|(_, (c, _))| *c == colour) {
+            Some((at, (_, total))) => {
+                *total += volume;
+                places.push(at);
+            }
+            None => {
+                places.push(colours.len());
+                colours.push((colour, volume));
+            }
+        }
     }
-    (2..=MAX_FILAMENTS).contains(&colours.len()).then_some(out)
+    if !(2..=MAX_FILAMENTS).contains(&colours.len()) {
+        return None;
+    }
+    let mut order: Vec<(usize, f64)> = colours.iter().map(|(_, volume)| *volume).enumerate().collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1));
+    places.iter().map(|at| order.iter().position(|(k, _)| k == at).map(|n| n + 1)).collect()
 }
 
 /// The slicer settings ([`SLICER_SETTINGS`]) that give each body its filament, for the objects
@@ -1847,9 +1864,9 @@ pub(crate) mod tests {
         assert!(x.contains("name=\"A\"") && !x.contains("name=\"B\""), "{x}");
     }
 
-    /// Bodies in different colours get filaments of their own in the slicer settings: numbered from 1
-    /// in the order written, equal colours alike, a copy as its mesh, and each part of an object by
-    /// its mesh's id. One colour, or more than the slicer has slots for, writes no settings.
+    /// Bodies in different colours get filaments of their own in the slicer settings: numbered from 1,
+    /// the colour of the most material first, equal colours alike, a copy as its mesh, and each part
+    /// of an object by its mesh's id. One colour, or more than the slicer has slots for, writes no settings.
     #[test]
     fn bodies_of_different_colours_get_filaments_of_their_own() {
         let coloured = |name: &str, color: [f32; 3]| MeshObject { color: Some(color), ..tetra(name) };
@@ -1878,12 +1895,19 @@ pub(crate) mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(read.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Lid & rim", "Plate"]);
 
-        // A copy of the inlay prints as the inlay, and its part names the inlay's mesh.
+        // The two grey bodies hold twice the inlay's volume, so grey is filament 1 with the inlay written
+        // first as well.
+        let inlay_first = [objects[1].clone(), objects[0].clone(), objects[2].clone()];
+        let xml = settings(&write_3mf(&inlay_first).unwrap()).unwrap();
+        assert_eq!(filaments(&xml), [2, 2, 1, 1, 1, 1], "{xml}");
+
+        // A copy of the inlay prints as the inlay, and its part names the inlay's mesh. Placed twice, the
+        // inlay is twice the block's volume: filament 1.
         let transform = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 5.0, 0.0, 0.0];
         let copies = BTreeMap::from([(2, MeshCopy { of: 1, transform })]);
         let placed = [coloured("Block", grey), coloured("Inlay", black), MeshObject { name: "Inlay 2".into(), ..MeshObject::default() }];
         let xml = settings(&write_3mf_placed(&placed, &copies, &[], &[], None, PartsAs::Components).unwrap()).unwrap();
-        assert_eq!(filaments(&xml), [1, 1, 2, 2, 2, 2], "{xml}");
+        assert_eq!(filaments(&xml), [2, 2, 1, 1, 1, 1], "{xml}");
         assert!(xml.split("<object id=\"4\">").nth(1).unwrap().contains("<part id=\"3\""), "{xml}");
 
         let plain = [tetra("A"), tetra("B")];

@@ -329,8 +329,8 @@ Cura then load it as one object with a part per body, and each part can take its
 design's own bodies, and a component with a single body, stay objects of their own.
 
 When the bodies have two to 16 different colours, the 3MF also gives each colour a filament of its
-own for Bambu Studio and OrcaSlicer: the first body's colour is filament 1, the next new colour
-filament 2, and so on. Bodies of one colour share a filament, and so do the bodies without a colour.
+own for Bambu Studio and OrcaSlicer: the colour with the most volume is filament 1, the next
+filament 2, and so on, so raised lettering gets the same number in every file. Bodies of one colour share a filament, and so do the bodies without a colour.
 A colour given to a face alone does not change the body's filament.
 
 A part placed many times is written once in a 3MF: each other placement is an object of its own
