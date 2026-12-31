@@ -65,8 +65,10 @@ struct Foot {
 }
 
 /// The foot at `v` on face `i` of `w`: the face's edges from there, each under a wall ruled square
-/// to the face, until they are farther than `reach` from the edge. `None` where there is none, or
-/// where one ends within `zone` of the band's side, which would leave a sliver.
+/// to the face, until they are farther than `reach` from the edge. `None` where there is none,
+/// where one ends within `zone` of the band's side, which would leave a sliver, and where one turns
+/// back along the edge, inside the wall ahead of it carried on: past a wall that narrows the face
+/// so, the blend is the executives' to build as if the face went on, or to refuse (#27668).
 fn foot(
     k: &Kernel,
     b: &mut Brep,
@@ -86,6 +88,13 @@ fn foot(
         span: [f64::INFINITY, f64::NEG_INFINITY],
         stands: false,
     };
+    let outward = if w.vertices.first() == Some(&v) {
+        -1.0
+    } else {
+        1.0
+    };
+    // the wall ahead: its last point and one just before, each along the edge and into the face
+    let mut ahead: Option<[[f64; 2]; 2]> = None;
     let (mut at, mut last) = (v, w.edge);
     for _ in 0..boundary.len() {
         k.check_cancelled("blend::ends_on_walls::plan")?;
@@ -111,6 +120,7 @@ fn foot(
             return Ok(None);
         };
         let mut depth = 0.0;
+        let mut ends = [[0.0; 2]; 2];
         for j in 0..=READ_ALONG {
             let part = f64::from(j) / f64::from(READ_ALONG);
             let p = edge_point(k, b, e, if backwards { 1.0 - part } else { part })?;
@@ -120,6 +130,16 @@ fn foot(
             if depth < -zone || (j > 0 && depth <= zone) {
                 return Ok(None);
             }
+            if let Some([[a0, d0], [a1, d1]]) = ahead {
+                // (the wall ahead runs into the face at its end, or it is no wall of a foot)
+                let run = d1 - d0;
+                let past = outward * (along - a1);
+                let inside = past * run < outward * (a1 - a0) * (depth - d1) - zone * run;
+                if run <= 0.0 || (inside && past < -zone) {
+                    return Ok(None);
+                }
+            }
+            ends = [ends[1], [along, depth]];
             let [low, high] = found.span;
             found.span = [low.min(along), high.max(along)];
             found.end = p;
@@ -140,6 +160,7 @@ fn foot(
         if depth > reach {
             return Ok(Some(found));
         }
+        ahead = Some(ends);
         (at, last) = (on, e);
     }
     Ok(None)

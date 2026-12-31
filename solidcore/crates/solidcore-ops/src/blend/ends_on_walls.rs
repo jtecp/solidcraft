@@ -299,13 +299,31 @@ mod tests {
         }
     }
 
-    /// A hole in the band, a rib with one wall there, and an edge with no rib are not taken.
+    /// A hole in the band, a rib with one wall there, an edge with no rib, and a rib whose second
+    /// wall turns back into the band (from (1, 16) to (2, 15)) are not taken.
     #[test]
     fn a_band_with_something_else_in_it_is_left() {
         let hole = make_cylinder([0.8, 8.0, -1.0], 0.3, 20.0).unwrap();
         let holed = boolean(part(), hole, BooleanOp::Subtract).unwrap().unwrap();
         let block = make_box([0.0, 0.0, 0.0], [20.0, 40.0, 10.0]).unwrap();
+        let line = |[a, b]: [f64; 2], [c, d]: [f64; 2]| Curve::Line {
+            start: [a, b, 10.0],
+            end: [c, d, 10.0],
+        };
+        let foot = [
+            [0.0, 15.0],
+            [1.0, 16.0],
+            [2.0, 15.0],
+            [2.0, 30.0],
+            [0.0, 30.0],
+        ];
+        let sides: Vec<Curve> = (0..5).map(|i| line(foot[i], foot[(i + 1) % 5])).collect();
+        let rib = swept(&sides, solidcore::Vec3::new(0.0, 0.0, 1.0), 7.0).unwrap();
+        let back = boolean(block.copy().unwrap(), rib, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
         for (what, body, at, size) in [
+            ("turned back", back, [0.0, 7.0, 10.0], 1.5),
             ("hole", holed, [0.0, 7.0, 10.0], 1.5),
             ("one wall", part(), [0.0, 7.0, 10.0], 1.0),
             ("no rib", block, [0.0, 20.0, 10.0], 1.5),
