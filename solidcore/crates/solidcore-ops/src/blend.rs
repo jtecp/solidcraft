@@ -146,6 +146,7 @@ mod band_features;
 mod bore_cone;
 mod carry_on;
 mod consume;
+mod ends_on_walls;
 mod exact_round;
 mod fill_past_flat;
 mod fill_to_mitre;
@@ -160,6 +161,7 @@ mod room;
 mod round_into_wall;
 mod sized_cut;
 mod strip_under_round;
+mod take_off;
 mod taken_whole;
 mod wall_carried_down;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
@@ -8107,6 +8109,44 @@ fn blend_routes(
                     return Err(e);
                 }
                 Ok(None) | Err(_) => {}
+            }
+            // (not upstream) a blend whose end crosses more than one wall of a rib on one of its
+            // faces ([`ends_on_walls`])
+            if corners == Corners::Filled && !any_swept(turn, edge_turns) {
+                let run_out = if kind == Blend::Round {
+                    solidcore::blend::run_out::RunOutKind::Round
+                } else {
+                    solidcore::blend::run_out::RunOutKind::Chamfer
+                };
+                let note = crate::session::note();
+                let failed = crate::session::failed_so_far();
+                match crate::attempts::run_opt("ops.blend.ends_on_walls", || {
+                    ends_on_walls::blend_onto_walls(
+                        body,
+                        order,
+                        edges,
+                        (run_out, &each),
+                        options.contract,
+                        options.judge,
+                    )
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => {
+                        return Err(e);
+                    }
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
+                }
             }
             // (not upstream) a convex round that ends partly under a face and partly past that
             // face's side, on one in the same plane (a slab on part of a block's top): the round

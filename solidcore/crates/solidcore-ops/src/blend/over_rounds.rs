@@ -6,24 +6,17 @@
 //! takes off ([`solidcore::blend::over_rounds`]); this turns that solid and takes it off the part.
 
 use solidcore::blend::over_rounds::{plan, OverRounds, Piece};
-use solidcore::geom::attribute::{Attribute, Behavior};
-use solidcore::EntityRef;
 
-use super::{
-    blend_expect, done, run_out_mark, solids_and_shells, without_run_out_marks, RunOutMade,
-    RUN_OUT_MADE_ID,
-};
+use super::take_off::{mark_made, take_off};
 use crate::body::{Body, Contract, FinishJudge};
-use crate::boolean::boolean;
-use crate::session::with_body;
 use crate::sweep::{revolve, Curve};
-use crate::{BooleanOp, Error, Result};
+use crate::Result;
 
-/// What the round of `corner` takes off, its own faces marked ([`RunOutMade`]).
+/// What the round of `corner` takes off, its own faces marked.
 ///
 /// # Errors
 /// The kernel's errors from the turn.
-fn taken(corner: &OverRounds) -> Result<Body> {
+fn taken(corner: &OverRounds) -> Result<Option<Body>> {
     let outline: Vec<Curve> = corner
         .section()
         .into_iter()
@@ -55,29 +48,17 @@ fn taken(corner: &OverRounds) -> Result<Body> {
         corner.angle,
         true,
     )?;
-    with_body("over_rounds", &taken, |k, b| {
-        for f in b.face_list().to_vec() {
-            if corner.made(k, b, f)? {
-                b.add_attribute(
-                    EntityRef::Face(f),
-                    Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, RunOutMade),
-                )?;
-            }
-        }
-        Ok(Ok::<_, Error>(()))
-    })??;
-    Ok(taken)
+    mark_made(&taken, |k, b, f| corner.made(k, b, f))?;
+    Ok(Some(taken))
 }
 
 /// The round of `radius` on `body`'s edges `edges` (through `order`, or the body's own edge
-/// order), an upright edge and the arrises of the smaller rounds at its ends ([`plan`]). The faces
-/// made are returned by index in `body`'s native face list. `None`, `body` untouched, where the
-/// edges are no such corner, where anything but the corner lies in what the round takes off
-/// ([`OverRounds::holds_only_its_corner`]), and where the part comes apart or a hollow in it opens.
+/// order), an upright edge and the arrises of the smaller rounds at its ends ([`plan`]). `None`,
+/// `body` untouched, where the edges are no such corner, or anything but the corner lies in what
+/// the round takes off ([`OverRounds::holds_only_its_corner`]); else as [`take_off`].
 ///
 /// # Errors
-/// The kernel's errors from the reads, the turn and the booleans; the contract's refusals;
-/// [`Error::ChangedMeanwhile`] where another call changed `body` while the round was built.
+/// As [`take_off`].
 pub(super) fn round_over_rounds(
     body: &Body,
     order: Option<&crate::Order>,
@@ -86,78 +67,23 @@ pub(super) fn round_over_rounds(
     contract: Contract,
     judge: Option<FinishJudge>,
 ) -> Result<Option<Vec<usize>>> {
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
-    let planned = with_body("over_rounds", &snapshot, |k, b| {
-        let edge_order = copied_order
-            .as_ref()
-            .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let mut picked = Vec::with_capacity(edges.len());
-        for &i in edges {
-            match edge_order.get(i) {
-                Some(&e) if b.edge_list().contains(&e) => picked.push(e),
-                _ => return Ok(Ok(None)),
-            }
-        }
-        let Some(corner) = plan(k, b, &picked, radius)? else {
-            return Ok(Ok(None));
-        };
-        let expect = blend_expect(k, b, contract)?.judged_by(judge);
-        Ok(Ok::<_, Error>(Some((corner, expect))))
-    })??;
-    let Some((corner, expect)) = planned else {
-        return Ok(None);
-    };
-    let taken = taken(&corner)?;
-    match boolean(snapshot.copy()?, taken.copy()?, BooleanOp::Intersect)? {
-        Some(within) if solids_and_shells(&within)?.0 == 1 => {
-            let alone = with_body("over_rounds", &within, |k, b| {
-                Ok(Ok::<_, Error>(corner.holds_only_its_corner(k, b)?))
-            })??;
-            if !alone {
-                return Ok(None);
-            }
-        }
-        _ => return Ok(None),
-    }
-    let whole = solids_and_shells(&snapshot)?;
-    let Some(out) = boolean(snapshot, taken, BooleanOp::Subtract)? else {
-        return Ok(None);
-    };
-    if solids_and_shells(&out)? != whole {
-        return Ok(None);
-    }
-    let made = with_body("over_rounds", &out, |k, b| {
-        if let Err(e) = done(k, b, expect, contract)? {
-            return Ok(Err(e));
-        }
-        let faces = b.face_list().iter().copied().enumerate();
-        let made: Vec<usize> = faces
-            .filter(|&(_, f)| run_out_mark(b, f).is_some())
-            .map(|(i, _)| i)
-            .collect();
-        without_run_out_marks(b)?;
-        Ok(Ok::<_, Error>(made))
-    })??;
-    if made.is_empty() {
-        return Ok(None);
-    }
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
-    Ok(Some(made))
+    take_off(
+        body,
+        (order, edges),
+        (contract, judge),
+        |k, b, picked| plan(k, b, picked, radius),
+        taken,
+        |corner, k, b| corner.holds_only_its_corner(k, b),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::blend::{blend, Blend, Corners};
+    use crate::boolean::boolean;
     use crate::sweep::{extrude, DraftCorner};
+    use crate::BooleanOp;
 
     /// The block's side, its height and the small round's radius.
     const SIDE: f64 = 40.0;

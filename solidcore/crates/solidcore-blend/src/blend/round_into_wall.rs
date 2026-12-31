@@ -352,7 +352,7 @@ impl HalfSpace {
 /// How a wall stands on the face: its foot a line, an arc of the cylinder about `axis`, or a
 /// curve of a surface of extrusion.
 #[derive(Debug, Clone, Copy)]
-enum Wall {
+pub(super) enum Wall {
     Plane,
     Cylinder {
         origin: Point3,
@@ -369,7 +369,7 @@ fn invalid(why: &'static str) -> SolidError {
 /// How face `w` stands on a face of outward normal `up`, where it is ruled along `up`:
 /// a plane holding `up`, a cylinder about an axis along `up` (both read exactly), or a surface
 /// of extrusion whose extrusion vector is along `up`. `None` otherwise.
-fn wall_of(k: &Kernel, b: &Brep, w: FaceId, up: Vec3) -> Result<Option<Wall>> {
+pub(super) fn wall_of(k: &Kernel, b: &Brep, w: FaceId, up: Vec3) -> Result<Option<Wall>> {
     match exact_ruling(k, b, w)? {
         Some(r @ Ruling::Plane { .. }) => return Ok(r.holds(up).then_some(Wall::Plane)),
         Some(
@@ -458,7 +458,7 @@ fn net_is_extrusion(s: &BSplineSurface, up: Vec3) -> Result<bool> {
 }
 
 /// The edge's curve at the fraction `s` of its interval.
-fn edge_point(k: &Kernel, b: &Brep, e: EdgeId, s: f64) -> Result<Point3> {
+pub(super) fn edge_point(k: &Kernel, b: &Brep, e: EdgeId, s: f64) -> Result<Point3> {
     let ivl = b.edge(e)?.interval;
     let curve = edge::curve(b, e)?.ok_or_else(|| invalid("a wall's foot without a curve"))?;
     curve.evaluate_point(k, ivl.evaluate(s))
@@ -466,7 +466,7 @@ fn edge_point(k: &Kernel, b: &Brep, e: EdgeId, s: f64) -> Result<Point3> {
 
 /// The piece of the loop along edge `e`, entered at `from` (its start vertex, else its end:
 /// `reversed`), on a wall of kind `wall`.
-fn piece(
+pub(super) fn piece(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
@@ -571,7 +571,7 @@ fn nurbs_of(k: &Kernel, b: &Brep, e: EdgeId, reversed: bool) -> Result<Option<Wa
 }
 
 /// `piece` moved by `by`.
-fn moved(piece: WallPiece, by: Vec3) -> WallPiece {
+pub(super) fn moved(piece: WallPiece, by: Vec3) -> WallPiece {
     match piece {
         WallPiece::Line { a, b } => WallPiece::Line {
             a: a + by,

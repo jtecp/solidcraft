@@ -1,0 +1,278 @@
+//! The plan of a chamfer or a round of a straight edge between two flat faces whose end crosses
+//! more than one wall: the edge runs up against a rib standing on one of its faces, and the rib's
+//! foot turns within the blend's band (a slanted end wall that goes over into a rounded corner).
+//! The blend executives end a blend on one face and refuse it there. The blend itself is plain:
+//! it stops on each wall carried on into the part.
+//!
+//! Not upstream (solidcore's). The walls are ruled square to the face they stand on, so carried
+//! on they are the foot swept into the face's material: the blend takes off what lies within its
+//! section along the edge and under the part of the face between the feet at the edge's two ends
+//! ([`EndsOnWalls::outline`]). An application sweeps both and takes their common part off.
+//! Only the walls within the band and the edge's own faces may bound that
+//! ([`EndsOnWalls::faces`]).
+//!
+//! Deviations: none. No recursion.
+
+use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::blend::round_into_wall::{edge_point, moved, piece, wall_of, WallPiece};
+use crate::blend::run_out::{one, RunOut, RunOutKind};
+use crate::blend::straight_wedge::{flat_wedge, StraightWedge};
+use crate::error::Result;
+use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
+use crate::kernel::Kernel;
+use crate::math::{Point3, Vec3};
+use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::topology::topology_traverser::face_edges;
+use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
+
+/// How many equal parts of a foot are read for where it runs.
+const READ_ALONG: u32 = 16;
+
+/// How far the outline and the section reach past the part, in the blend's reach.
+const PAST: f64 = 0.125;
+
+/// One edge's blend that ends on walls.
+#[derive(Debug, Clone)]
+pub struct EndsOnWalls {
+    /// The blend's section, at the start of its sweep.
+    pub section: RunOut,
+    /// The edge's unit direction, along which the section is swept.
+    pub along: Vec3,
+    /// How far it is swept.
+    pub length: f64,
+    /// The outline between the walls, above the face they stand on, each piece's end the next
+    /// one's start.
+    pub outline: Vec<WallPiece>,
+    /// Into the part from that face: the direction the outline is swept in.
+    pub down: Vec3,
+    /// How far it is swept.
+    pub depth: f64,
+    /// How many faces the part taken off has: one on each face of the edge, the blend's, and one
+    /// on each wall within the band.
+    pub faces: usize,
+}
+
+/// The foot of the walls at one end of the edge.
+struct Foot {
+    /// Its edges from the edge's end into the face, each with whether it is run backwards.
+    edges: Vec<(EdgeId, bool)>,
+    /// Where it leaves the band.
+    end: Point3,
+    /// How far along the edge it reaches back and on.
+    span: [f64; 2],
+    /// Whether a wall stands up from the face there.
+    stands: bool,
+}
+
+/// The foot at `v` on face `i` of `w`: the face's edges from there, each under a wall ruled square
+/// to the face, until they are farther than `reach` from the edge. `None` where there is none, or
+/// where one ends within `zone` of the band's side, which would leave a sliver.
+fn foot(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    i: usize,
+    v: VertexId,
+    [reach, zone]: [f64; 2],
+) -> Result<Option<Foot>> {
+    let (Some(&face), Some(&up), Some(&into)) = (w.faces.get(i), w.normals.get(i), w.into.get(i))
+    else {
+        return Ok(None);
+    };
+    let boundary = face_edges(b, face)?;
+    let mut found = Foot {
+        edges: Vec::new(),
+        end: w.start,
+        span: [f64::INFINITY, f64::NEG_INFINITY],
+        stands: false,
+    };
+    let (mut at, mut last) = (v, w.edge);
+    for _ in 0..boundary.len() {
+        k.check_cancelled("blend::ends_on_walls::plan")?;
+        let mut next = None;
+        for &e in &boundary {
+            if e == last {
+                continue;
+            }
+            let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? else {
+                continue;
+            };
+            let step = match (s == at, t == at) {
+                (true, false) => (e, false, t),
+                (false, true) => (e, true, s),
+                (false, false) => continue,
+                (true, true) => return Ok(None),
+            };
+            if next.replace(step).is_some() {
+                return Ok(None);
+            }
+        }
+        let Some((e, backwards, on)) = next else {
+            return Ok(None);
+        };
+        let mut depth = 0.0;
+        for j in 0..=READ_ALONG {
+            let part = f64::from(j) / f64::from(READ_ALONG);
+            let p = edge_point(k, b, e, if backwards { 1.0 - part } else { part })?;
+            let along = (p - w.start).dot(w.along);
+            depth = (p - w.start).dot(into);
+            // (the foot runs into the face, and never back over the edge)
+            if depth < -zone || (j > 0 && depth <= zone) {
+                return Ok(None);
+            }
+            let [low, high] = found.span;
+            found.span = [low.min(along), high.max(along)];
+            found.end = p;
+        }
+        let mut walls = edge::faces(b, e, None)?;
+        walls.retain(|&f| f != face);
+        let &[wall] = walls.as_slice() else {
+            return Ok(None);
+        };
+        if wall_of(k, b, wall, up)?.is_none() {
+            return Ok(None);
+        }
+        found.stands |= is_concave_edge(k, b, e)?;
+        found.edges.push((e, backwards));
+        if (depth - reach).abs() <= zone {
+            return Ok(None);
+        }
+        if depth > reach {
+            return Ok(Some(found));
+        }
+        (at, last) = (on, e);
+    }
+    Ok(None)
+}
+
+/// The pieces of `foot`'s edges on the face of outward normal `up`, from the edge into the face,
+/// or back out of it.
+fn pieces(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    up: Vec3,
+    foot: &Foot,
+    back: bool,
+) -> Result<Option<Vec<WallPiece>>> {
+    let mut out = Vec::new();
+    for &(e, backwards) in &foot.edges {
+        let mut walls = edge::faces(b, e, None)?;
+        walls.retain(|&f| f != face);
+        let Some(&wall) = walls.first() else {
+            return Ok(None);
+        };
+        let Some(kind) = wall_of(k, b, wall, up)? else {
+            return Ok(None);
+        };
+        let Some(p) = piece(k, b, e, backwards != back, kind, up)? else {
+            return Ok(None);
+        };
+        out.push(p);
+    }
+    if back {
+        out.reverse();
+    }
+    Ok(Some(out))
+}
+
+/// The blend of `w` with section `section` between the feet on its face `i`; `None` where the
+/// walls there are not as [`plan`] takes them.
+fn between_feet(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    section: &RunOut,
+    i: usize,
+    zone: f64,
+) -> Result<Option<EndsOnWalls>> {
+    let (Some(&face), Some(&up), Some(&into)) = (w.faces.get(i), w.normals.get(i), w.into.get(i))
+    else {
+        return Ok(None);
+    };
+    let [first, last] = w.vertices;
+    let within = [section.reach, zone];
+    let Some(first) = foot(k, b, w, i, first, within)? else {
+        return Ok(None);
+    };
+    let Some(last) = foot(k, b, w, i, last, within)? else {
+        return Ok(None);
+    };
+    let ([low, near], [far, high]) = (first.span, last.span);
+    // (a plain end is the executives' to settle, and so is a foot of one wall)
+    let turns = |f: &Foot| f.stands && f.edges.len() > 1;
+    if !(turns(&first) || turns(&last)) || !(near + zone < far) {
+        return Ok(None);
+    }
+    let (Some(there), Some(back)) = (
+        pieces(k, b, face, up, &last, false)?,
+        pieces(k, b, face, up, &first, true)?,
+    ) else {
+        return Ok(None);
+    };
+    let past = PAST * section.reach;
+    let line = |a: Point3, z: Point3| WallPiece::Line { a, b: z };
+    let (out, over) = (into * -past, up * past);
+    let mut outline = vec![line(w.start + out, w.end + out), line(w.end + out, w.end)];
+    let faces = 3 + there.len() + back.len();
+    outline.extend(there);
+    outline.push(line(last.end, first.end));
+    outline.extend(back);
+    outline.push(line(w.start, w.start + out));
+    let mut section = *section;
+    section.origin = section.origin + w.along * (low - past);
+    Ok(Some(EndsOnWalls {
+        section,
+        along: w.along,
+        length: high - low + 2.0 * past,
+        outline: outline.into_iter().map(|p| moved(p, over)).collect(),
+        down: up * -1.0,
+        depth: section.reach + 2.0 * past,
+        faces,
+    }))
+}
+
+/// The blend of `kind` and size `each` of each of the convex `edges`: straight between flat faces,
+/// with walls square to one of its faces at both ends, at one of them more than one wall within
+/// the band and one that stands up from the face. `None` for any other edges, and for more than
+/// one (their blends could meet).
+///
+/// # Errors
+/// The kernel's errors reading the edges and their faces, and a cancel.
+pub fn plan(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+) -> Result<Option<EndsOnWalls>> {
+    let (&[e], &[size]) = (edges, each) else {
+        return Ok(None);
+    };
+    let box_size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(box_size > 0.0 && box_size.is_finite()) {
+        return Ok(None);
+    }
+    let tolerance = (box_size * 1e-9).max(1e-9);
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
+    let Some(w) = flat_wedge(k, b, e, tolerance)? else {
+        return Ok(None);
+    };
+    if w.concave {
+        return Ok(None);
+    }
+    let Some(section) = one(&w, kind, size, box_size, tolerance) else {
+        return Ok(None);
+    };
+    if section.reach <= zone {
+        return Ok(None);
+    }
+    for i in 0..w.faces.len() {
+        if let Some(planned) = between_feet(k, b, &w, &section, i, zone)? {
+            return Ok(Some(planned));
+        }
+    }
+    Ok(None)
+}
