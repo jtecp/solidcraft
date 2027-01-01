@@ -100,8 +100,10 @@ pub use crate::blend::fillet_exact::class::{
     circle_chord_wedge, class_surface, classify_ball_on_collapsed_offset, classify_blend_spine,
     classify_supports, BlendQuadric, BlendSpine, ClassInputs, ExactBlend, QuadricKind,
 };
+use crate::blend::fillet_exact::rational::FilletGeomParts;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId};
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType};
+use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, BlendInput};
 use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::vector2d::Point2;
@@ -279,7 +281,7 @@ fn focal_offset(
 fn edge_match(
     k: &Kernel,
     surface: &Surface,
-    curve: &crate::curve::curve::Curve,
+    curve: &Curve,
     ivl: crate::geom::extent1d::Extent1d,
     off: f64,
     tol: f64,
@@ -2243,7 +2245,6 @@ fn keep_definition(
     blend: &ExactBlend,
     fillet_geom: Option<FilletGeomId>,
 ) -> Result<()> {
-    use crate::curve::curve::CurveKind;
     let (Some(class), Some(inputs)) = (ExactClass::of_spine(blend.spine), blend.inputs) else {
         return Ok(());
     };
@@ -2261,18 +2262,50 @@ fn keep_definition(
         Some(g) => g,
         None => s.first_fillet_geom()?,
     };
-    let leader = match pseudo
-        .geom(g)?
-        .center_line_curve
-        .as_ref()
-        .map(crate::curve::curve::Curve::kind)
-    {
+    let round = exact_round(
+        s,
+        k,
+        blend,
+        class,
+        inputs,
+        pseudo.geom(g)?.center_line_curve.as_ref(),
+    )?;
+    let Some(surface) = pseudo.geom_mut(g)?.fillet_surface_mut(None)? else {
+        return Err(Failure::new(
+            OP,
+            BlendFailure::Defect {
+                why: "the fillet geometry has no surface though the exact build that just \
+                      succeeded stored one in it",
+            },
+        )
+        .with_status(SM_ERR_NULL_POINTER)
+        .into_error());
+    };
+    // The round keeps its definition only where it is proved; a net the certificate refuses
+    // refuses the fillet (definitions-and-certificates.md §7.1, §7.4), never kept bare.
+    round.recertify(k, surface)?;
+    surface.set_exact_round(Some(round));
+    Ok(())
+}
+
+/// The definition of a round of `class`: its supports (the faces the class was read off), the
+/// ball's radius and the centre line `leader`.
+fn exact_round(
+    s: &FilletSolver,
+    k: &Kernel,
+    blend: &ExactBlend,
+    class: ExactClass,
+    inputs: ClassInputs,
+    leader: Option<&Curve>,
+) -> Result<ExactRound> {
+    use crate::curve::curve::CurveKind;
+    let leader = match leader.map(Curve::kind) {
         Some(CurveKind::BSpline(c)) => Some(c),
         Some(CurveKind::Line(c)) => Some(c.base()),
         Some(CurveKind::Ellipse(c)) => Some(c.base()),
         _ => None,
     };
-    let round = ExactRound::create(
+    ExactRound::create(
         k,
         class,
         [
@@ -2298,23 +2331,36 @@ fn keep_definition(
         blend.radius,
         leader,
         inputs,
-    )?;
-    let Some(surface) = pseudo.geom_mut(g)?.fillet_surface_mut(None)? else {
-        return Err(Failure::new(
-            OP,
-            BlendFailure::Defect {
-                why: "the fillet geometry has no surface though the exact build that just \
-                      succeeded stored one in it",
-            },
-        )
-        .with_status(SM_ERR_NULL_POINTER)
-        .into_error());
+    )
+}
+
+/// Whether the round `parts` of a rational spine is proved to be the round of the faces its
+/// class was read off ([`ExactRound::recertify`]), so [`keep_definition`] can keep it.
+///
+/// The class is read within the body's tolerance, the proof holds to rounding. Two cylinders of
+/// one radius whose axes miss each other by 1e-13 (the two halves of a mirrored sketch) are
+/// read as meeting, yet no conic lies on both their offsets: the ball's arcs along it are a
+/// round of other faces. That is no fault of the input, only not the exact class's case: the
+/// round is then traced, with the distance its trace proves.
+///
+/// # Errors
+///
+/// Those of copying the supports, and any failure of the proof but its refusal.
+fn proves_definition(
+    s: &FilletSolver,
+    k: &Kernel,
+    blend: &ExactBlend,
+    parts: &FilletGeomParts,
+) -> Result<bool> {
+    let (Some(class), Some(inputs)) = (ExactClass::of_spine(blend.spine), blend.inputs) else {
+        return Ok(true);
     };
-    // The round keeps its definition only where it is proved; a net the certificate refuses
-    // refuses the fillet (definitions-and-certificates.md §7.1, §7.4), never kept bare.
-    round.recertify(k, surface)?;
-    surface.set_exact_round(Some(round));
-    Ok(())
+    let round = exact_round(s, k, blend, class, inputs, parts.center_line.as_ref())?;
+    match round.recertify(k, &parts.surface) {
+        Ok(_) => Ok(true),
+        Err(SolidError::InvalidInput { .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Not the fork (#17875): a chamfer of the circle class keeps its definition, the chord
@@ -2636,18 +2682,15 @@ fn exact_fillet_geom_of_class(
         }
         // tangency-labs/smlib@0061c41 (conic) and 1b5f1e7 (conic pair): the exact
         // rational surface of the ball's arcs
-        BlendSpine::Conic | BlendSpine::ConicPair => {
-            spine_geom::calc_rational_spine_fillet_geom(
-                ops,
-                k,
-                b,
-                pseudo,
-                blend,
-                tsects,
-                fillet_geom,
-            )?;
-            Ok(true)
-        }
+        BlendSpine::Conic | BlendSpine::ConicPair => spine_geom::calc_rational_spine_fillet_geom(
+            ops,
+            k,
+            b,
+            pseudo,
+            blend,
+            tsects,
+            fillet_geom,
+        ),
         // tangency-labs/smlib@dda3b5d: faces touching at one point, exact on their nodal
         // quartic
         BlendSpine::NodalQuartic => {
@@ -2670,8 +2713,7 @@ fn exact_fillet_geom_of_class(
                 blend,
                 tsects,
                 fillet_geom,
-            )?;
-            Ok(true)
+            )
         }
         BlendSpine::Traced => Ok(false),
     }

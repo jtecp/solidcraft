@@ -1453,3 +1453,89 @@ fn curvature_rounds_skip_the_touches_apart_second_try() {
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(take_touches_apart_runs(), 0);
 }
+
+/// Two walls that lean in over arcs of one radius meet in a mitre edge: upright, then along both
+/// arcs at once. With the second wall a hair higher (2e-13, what a mirrored sketch's last digits
+/// make of it) the arcs' axes miss each other, so no ellipse is the centre line of a ball on both
+/// any more, but the round along the edge is the same to any length one could measure.
+#[test]
+#[allow(clippy::disallowed_methods)] // builds the body the test rounds, not ops computing geometry
+fn a_round_follows_a_mitre_of_arcs_whose_axes_miss_by_a_hair() {
+    use crate::boolean::boolean;
+    use crate::sweep::Curve;
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let (radius, foot) = (10.0, 5.0);
+    let lean = 30.0_f64.to_radians();
+    let wall = |swap: bool, lift: f64| {
+        let to = |p: [f64; 2]| {
+            if swap {
+                [0.0, p[0], p[1] + lift]
+            } else {
+                [p[0], 0.0, p[1] + lift]
+            }
+        };
+        let line = |p: [f64; 2], q: [f64; 2]| Curve::Line {
+            start: to(p),
+            end: to(q),
+        };
+        let top = [radius * lean.sin(), foot + radius * lean.cos()];
+        let arc = Curve::Arc {
+            center: to([0.0, foot]),
+            axis: if swap {
+                [-1.0, 0.0, 0.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            },
+            reference: [0.0, 0.0, 1.0],
+            radius,
+            start: lean,
+            end: 90.0_f64.to_radians(),
+        };
+        let sides = [
+            line([0.0, 0.0], [0.0, top[1]]),
+            line([0.0, top[1]], top),
+            arc,
+            line([radius, foot], [radius, 0.0]),
+            line([radius, 0.0], [0.0, 0.0]),
+        ];
+        let along = if swap {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        round_into_wall::swept(&sides, along, 20.0).unwrap()
+    };
+    let took = |lift: f64| {
+        let body = boolean(
+            wall(false, 0.0),
+            wall(true, lift),
+            crate::BooleanOp::Intersect,
+        )
+        .unwrap()
+        .unwrap();
+        let before = body.volume(1e-10).unwrap();
+        let edges = crate::pick::edges(&body, &[[radius, radius, 2.0]], 1e-3)
+            .unwrap()
+            .unwrap();
+        let edges = tangent_chain(&body, None, &edges, &[], 2.0_f64.to_radians())
+            .unwrap()
+            .members;
+        assert_eq!(edges.len(), 2, "the upright and the arcs' edge");
+        blend(&body, Blend::Round, &edges, &[1.0], &[], Corners::Filled)
+            .map(|_| before - body.volume(1e-10).unwrap())
+    };
+    let want = took(0.0).unwrap();
+    // a traced round lies within the body's tolerance, 1e-5, of the ball's own: over the arcs'
+    // edge, less than 13 long and a quarter turn of radius 1 wide, that is 2e-4 of volume
+    let traced = 1e-5 * 13.0 * std::f64::consts::FRAC_PI_2;
+    // the upright alone loses (1 - pi/4) r^2 per length, the arcs' edge something too
+    assert!(want > (1.0 - std::f64::consts::FRAC_PI_4) * foot);
+    for lift in [2e-13, -2e-13, 1e-12] {
+        let got = took(lift);
+        assert!(
+            got.as_ref().is_ok_and(|got| (got - want).abs() < traced),
+            "{lift}: {got:?}, not {want}"
+        );
+    }
+}
