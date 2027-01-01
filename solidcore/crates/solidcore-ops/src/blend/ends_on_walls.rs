@@ -4,14 +4,18 @@
 //! the walls); this sweeps both and takes their common part off the part.
 
 use solidcore::blend::ends_on_walls::{plan, EndsOnWalls};
+use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::run_out::{all_apart, RunOutKind, SectionPiece};
 use solidcore::query::face::p1::point_on_face;
+use solidcore::topology::{edge, vertex, EdgeId};
+use solidcore::{Brep, Kernel};
 
 use super::round_into_wall::{a3, curve, swept};
+use super::separate_runs::blend_a_run_at_a_time;
 use super::take_off::{mark_made, take_off};
 use super::{
-    in_turns, native_places, Asked, Blend, BlendOptions, LaterContact, OntoEarlier, TurnBuild,
-    TurnFeet, Turned, PICKED_ID,
+    in_turns, native_places, Asked, Blend, BlendOptions, Caps, LaterContact, OntoEarlier,
+    TurnBuild, TurnFeet, Turned, PICKED_ID,
 };
 use crate::body::{Body, Contract, FinishJudge};
 use crate::boolean::boolean;
@@ -87,7 +91,8 @@ pub(super) fn blend_onto_walls(
 /// one edge at a time): the other edges first, together, then each of those, every one a blend
 /// of its own on what the earlier ones left ([`in_turns`]). The faces made. `None`, `body`
 /// untouched, where no edge ends so, where a turn is refused or takes away part of a later
-/// turn's edge, and where the blends meet: together they take less than each does alone.
+/// turn's edge, and where the blends meet: together they take less than each does alone. Rounds
+/// that meet at corners of three are taken the other way round ([`corners_of_three`]).
 ///
 /// # Errors
 /// The kernel's errors from the plans, the turns and the volumes; [`Error::ChangedMeanwhile`]
@@ -159,6 +164,42 @@ pub(super) fn in_turns_onto_walls(
         onto_earlier: OntoEarlier::Allowed,
         feet: TurnFeet::AsMade,
     };
+    let corners = match (kind, each.first()) {
+        (Blend::Round, Some(&radius)) if each.iter().all(|&r| r == radius) => {
+            measure_body("ends_on_walls", body, |k, b| {
+                Ok(Ok::<_, Error>(corners_of_three(
+                    k,
+                    b,
+                    &places,
+                    &onto_walls,
+                )?))
+            })??
+            .map(|corners| Caps::Between { radius, corners })
+        }
+        _ => None,
+    };
+    if corners.is_some() {
+        let sequence: Vec<usize> = (1..=last + 1).collect();
+        let turn_of: Vec<Option<usize>> = turn_of
+            .iter()
+            .map(|turn| turn.map(|t| if t == 0 { last + 1 } else { t }))
+            .collect();
+        let turned = Turned {
+            turn_of: &turn_of,
+            caps: corners,
+            whole: false,
+            alone: false,
+            ..turned
+        };
+        let Some((out, made, seen)) = in_turns(body, turned, &sequence)? else {
+            // several such corners apart from each other: one at a time
+            return blend_a_run_at_a_time(body, asked, kind, options);
+        };
+        if !body.take_from_unchanged(&out, seen) {
+            return Err(Error::ChangedMeanwhile);
+        }
+        return Ok(Some(made));
+    }
     let sequence: Vec<usize> = (first..=last).collect();
     let Some((out, made, seen)) = in_turns(body, turned, &sequence)? else {
         return Ok(None);
@@ -178,6 +219,60 @@ pub(super) fn in_turns_onto_walls(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+/// How many corners the edges of `b` at `places` that end on walls (`onto_walls`) share with the
+/// others, each a corner of three edges, all asked for and all convex or all concave, where one
+/// of them ends on walls. There rounds of one radius are the same solid in either order: the ball
+/// that touches the corner's three faces is the end of each round. The round onto the walls comes
+/// first, alone, as it has to be built, and leaves an arc between the corner's other two edges;
+/// those are rounded together with it. `None` where no corner is shared or one is not so.
+///
+/// # Errors
+/// The kernel's, reading the edges.
+fn corners_of_three(
+    k: &Kernel,
+    b: &mut Brep,
+    places: &[usize],
+    onto_walls: &[bool],
+) -> solidcore::Result<Option<usize>> {
+    let native = b.edge_list().to_vec();
+    let mut asked: Vec<(EdgeId, bool)> = Vec::with_capacity(places.len());
+    for (place, &walls) in places.iter().zip(onto_walls) {
+        let Some(&e) = native.get(*place) else {
+            return Ok(None);
+        };
+        asked.push((e, walls));
+    }
+    let mut corners = 0;
+    for &(e, walls) in &asked {
+        if !walls {
+            continue;
+        }
+        let ends = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
+        for v in ends.into_iter().flatten() {
+            let at = vertex::edges(b, v, None)?;
+            let here: Vec<(EdgeId, bool)> = asked
+                .iter()
+                .copied()
+                .filter(|(a, _)| at.contains(a))
+                .collect();
+            if here.len() == 1 {
+                continue;
+            }
+            if here.len() != 3 || at.len() != 3 || here.iter().filter(|(_, w)| *w).count() != 1 {
+                return Ok(None);
+            }
+            let concave = is_concave_edge(k, b, e)?;
+            for &(other, _) in &here {
+                if is_concave_edge(k, b, other)? != concave {
+                    return Ok(None);
+                }
+            }
+            corners += 1;
+        }
+    }
+    Ok((corners > 0).then_some(corners))
 }
 
 /// The accuracy [`in_turns_onto_walls`] measures the parts it compares to.
@@ -206,18 +301,32 @@ mod tests {
 
     /// The rib from its [`FOOT`], where its foot is the slanted wall and the arc, to y = 30.
     fn rib() -> Body {
-        let line = |[a, b]: [f64; 2], [c, d]: [f64; 2]| Curve::Line {
-            start: [a, b, 10.0],
-            end: [c, d, 10.0],
+        rib_placed(|p| p, 0.0)
+    }
+
+    /// [`rib`] turned half a turn about the upright line through (10, 20).
+    fn turned_rib() -> Body {
+        rib_placed(|[x, y]| [20.0 - x, 40.0 - y], std::f64::consts::PI)
+    }
+
+    /// [`rib`] with every point of its profile moved by `to`, which turns it by `turn`.
+    fn rib_placed(to: impl Fn([f64; 2]) -> [f64; 2], turn: f64) -> Body {
+        let at = |p: [f64; 2]| {
+            let [x, y] = to(p);
+            [x, y, 10.0]
+        };
+        let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+            start: at(a),
+            end: at(b),
         };
         let [x, y] = CENTRE;
         let start = f64::atan2(CORNER[1] - y, CORNER[0] - x);
         let profile = [
             line([0.0, FOOT], CORNER),
             Curve::Arc {
-                center: [x, y, 10.0],
+                center: at(CENTRE),
                 axis: [0.0, 0.0, 1.0],
-                reference: [1.0, 0.0, 0.0],
+                reference: [turn.cos(), turn.sin(), 0.0],
                 radius: 1.0,
                 start,
                 end: 0.0,
@@ -358,6 +467,66 @@ mod tests {
             let took = before - body.volume(1e-10).unwrap();
             assert!((took - want).abs() < 1e-6, "{took}, not {want}");
         }
+    }
+
+    /// The same edge with the two others of its corner at (0, 0, 10), all three rounded at 1.5: the
+    /// rounds meet in the ball about (1.5, 1.5, 8.5). In the corner's cube of side 1.5 that takes
+    /// all but an eighth of the ball, 1.5^3 (1 - pi/6); past it each edge has its own bar of
+    /// section 1.5^2 (1 - pi/4), 20 and 10 long less the cube, and the edge at the rib what it
+    /// takes alone, less the bar it had in the cube. One face a round and one for the ball.
+    #[test]
+    fn a_round_onto_two_walls_meets_the_two_others_of_its_corner() {
+        use std::f64::consts::PI;
+        let size = 1.5_f64;
+        let bar = size.powi(2) * (1.0 - PI / 4.0);
+        let rib = volume(size, |x| size - (size * size - (size - x).powi(2)).sqrt());
+        let want =
+            rib - bar * size + bar * (20.0 + 10.0 - 2.0 * size) + size.powi(3) * (1.0 - PI / 6.0);
+        let body = part();
+        let before = body.volume(1e-10).unwrap();
+        let at = [[0.0, 7.0, 10.0], [10.0, 0.0, 10.0], [0.0, 0.0, 5.0]];
+        let edges = crate::pick::edges(&body, &at, 1e-3).unwrap().unwrap();
+        let made = blend(&body, Blend::Round, &edges, &[size], &[], Corners::Filled)
+            .unwrap()
+            .made;
+        assert_eq!(made.len(), 4);
+        let took = before - body.volume(1e-10).unwrap();
+        assert!((took - want).abs() < 1e-6, "{took}, not {want}");
+    }
+
+    /// That corner and, in the same call, its like at (20, 40, 10), where a second rib stands, the
+    /// first turned half a turn about the block's middle: two runs of edges that share no corner,
+    /// each taking what the first does alone.
+    #[test]
+    fn two_corners_of_rounds_that_each_end_on_two_walls_build_in_one_call() {
+        use std::f64::consts::PI;
+        let size = 1.5_f64;
+        let bar = size.powi(2) * (1.0 - PI / 4.0);
+        let rib_edge = volume(size, |x| size - (size * size - (size - x).powi(2)).sqrt());
+        let corner = rib_edge - bar * size
+            + bar * (20.0 + 10.0 - 2.0 * size)
+            + size.powi(3) * (1.0 - PI / 6.0);
+        let body = boolean(part(), turned_rib(), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let before = body.volume(1e-10).unwrap();
+        let first = [[0.0, 7.0, 10.0], [10.0, 0.0, 10.0], [0.0, 0.0, 5.0]];
+        let at: Vec<[f64; 3]> = first
+            .iter()
+            .copied()
+            .chain(first.iter().map(|[x, y, z]| [20.0 - x, 40.0 - y, *z]))
+            .collect();
+        let edges = crate::pick::edges(&body, &at, 1e-3).unwrap().unwrap();
+        let made = blend(&body, Blend::Round, &edges, &[size], &[], Corners::Filled)
+            .unwrap()
+            .made;
+        assert_eq!(made.len(), 8);
+        let took = before - body.volume(1e-10).unwrap();
+        assert!(
+            (took - 2.0 * corner).abs() < 1e-6,
+            "{took}, not {}",
+            2.0 * corner
+        );
     }
 
     /// A block 20 x 10 x 10 behind y = 0 whose underside is z = 0 from x = 6 on and slants up as

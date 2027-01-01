@@ -166,6 +166,7 @@ mod rim_cone;
 mod rim_round;
 mod room;
 mod round_into_wall;
+mod separate_runs;
 mod sized_cut;
 mod strip_under_round;
 mod take_off;
@@ -8524,7 +8525,49 @@ fn blend_routes(
                 }
                 Ok(None) | Err(_) => {
                     crate::session::note_back(note);
-                    Err(refused)
+                    // several runs of edges, where one run's wall is no wall of the others' or
+                    // the walls of all do not go back in one piece: a run at a time
+                    // ([`separate_runs`])
+                    let note = crate::session::note();
+                    let failed = crate::session::failed_so_far();
+                    let asked = Asked {
+                        order,
+                        edges,
+                        each: &each,
+                        edge_turns,
+                        split,
+                    };
+                    let into_material = matches!(
+                        refused,
+                        Error::TooLarge {
+                            why: Some(RoomReason::RunsIntoMaterial),
+                            ..
+                        }
+                    );
+                    match crate::attempts::run_opt("ops.blend.separate_runs", || {
+                        if !into_material || any_swept(turn, edge_turns) {
+                            return Ok(None);
+                        }
+                        separate_runs::blend_a_run_at_a_time(body, asked, kind, options)
+                    }) {
+                        Ok(Some(made)) => {
+                            return Ok(Blended {
+                                dropped: vec![false; edges.len()],
+                                holes: Vec::new(),
+                                made,
+                            });
+                        }
+                        Err(
+                            e @ (Error::Cancelled
+                            | Error::OutOfFuel { .. }
+                            | Error::ChangedMeanwhile),
+                        ) => return Err(e),
+                        Ok(None) | Err(_) => {
+                            crate::session::note_back(note);
+                            crate::session::failure_back(failed);
+                            Err(refused)
+                        }
+                    }
                 }
             }
         }
@@ -11843,9 +11886,9 @@ struct Turned<'a> {
     places: &'a [usize],
     turn_of: &'a [Option<usize>],
     build: TurnBuild<'a>,
-    /// (#23551) The radius at which every turn after the first also rounds the sharp edges of
-    /// the faces the earlier turns made ([`full_round_in_turns`]).
-    caps: Option<f64>,
+    /// (#23551) Which sharp edges of the faces the earlier turns made every turn after the first
+    /// also rounds.
+    caps: Option<Caps>,
     /// (#19967) Whether a later turn takes an edge only while its ends are still `body`'s.
     whole: bool,
     /// (tangency-labs/solidcraft#36478) How many of the turns, from the first, are each the two
@@ -11870,6 +11913,18 @@ struct Turned<'a> {
     onto_earlier: OntoEarlier,
     /// Where a turn's rounds end at an inside corner's two flats.
     feet: TurnFeet<'a>,
+}
+
+/// The sharp edges of the faces earlier turns made that a later turn rounds as well, and at which
+/// radius.
+#[derive(Clone, Copy)]
+enum Caps {
+    /// All of them ([`full_round_in_turns`]).
+    All(f64),
+    /// Those that join two of the turn's own edges: the arc an earlier round leaves between the
+    /// two other edges of a corner ([`ends_on_walls::in_turns_onto_walls`]). As many as `corners`,
+    /// or the turn is refused.
+    Between { radius: f64, corners: usize },
 }
 
 /// How each turn of [`in_turns`] builds its asked edges.
@@ -12143,7 +12198,7 @@ fn in_turns_noting(
                     return Ok(Ok::<_, Error>(None));
                 }
             }
-            if let (Some(r), true) = (caps, later) {
+            if let (Some(caps), true) = (caps, later) {
                 let cap_turn = match build {
                     TurnBuild::Blend {
                         edge_turns,
@@ -12161,7 +12216,25 @@ fn in_turns_noting(
                     ),
                     _ => None,
                 };
+                let asked_for = at.len();
+                let (r, between) = match caps {
+                    Caps::All(r) => (r, None),
+                    Caps::Between { radius: r, .. } => {
+                        let mut ends = Vec::new();
+                        for e in at.iter().filter_map(|&place| edges.get(place)) {
+                            ends.extend(edge::start_vertex(b, *e)?);
+                            ends.extend(edge::end_vertex(b, *e)?);
+                        }
+                        (r, Some(ends))
+                    }
+                };
                 for (place, &e) in edges.iter().enumerate() {
+                    if let Some(ends) = &between {
+                        let (v0, v1) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?);
+                        if v0 == v1 || ![v0, v1].iter().flatten().all(|v| ends.contains(v)) {
+                            continue;
+                        }
+                    }
                     if !at.contains(&place) && sharp_edge_of_made(k, b, e)? {
                         at.push(place);
                         sizes.push(r);
@@ -12169,6 +12242,10 @@ fn in_turns_noting(
                             turns_for_at.push(et);
                         }
                     }
+                }
+                if matches!(caps, Caps::Between { corners, .. } if at.len() != asked_for + corners)
+                {
+                    return Ok(Ok(None));
                 }
             }
             Ok(Ok(Some((at, sizes, turns_for_at, along, asked))))
@@ -12483,7 +12560,7 @@ fn full_round_in_turns(
             options,
             split,
         },
-        caps: Some(radius),
+        caps: Some(Caps::All(radius)),
         whole: false,
         strips: 0,
         measured: false,
