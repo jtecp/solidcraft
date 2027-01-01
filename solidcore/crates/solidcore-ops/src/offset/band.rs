@@ -5,7 +5,9 @@
 //! own.
 
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
-use solidcore::offset::draft::band::{cut_in_two, plan, Band, BandSweep, Bands, DraftBands};
+use solidcore::offset::draft::band::{
+    cut_in_two, plan, walls_bound, Band, BandSweep, Bands, DraftBands,
+};
 use solidcore::offset::draft::Draft;
 use solidcore::query::api_queries::face_point_clear_of_edges;
 use solidcore::query::face::p1::{point_inside_face, point_on_face};
@@ -23,7 +25,7 @@ use crate::sweep::{extrude, revolve, Curve, DraftCorner};
 use crate::{BooleanOp, Error, Result};
 
 /// The mark of the faces of the part and of the bands while the cells are told apart, off every
-/// face of the result: [`PICKED`], [`BOUND`], or the place of the band whose side on its face it
+/// face of the result: [`PICKED`], [`BOUND`], [`WALL`], or the place of the band whose side on its face it
 /// is.
 const BAND_ID: u64 = ids::USER_1 - 14;
 
@@ -32,6 +34,9 @@ const PICKED: i64 = -1;
 
 /// The mark of a band's own ends, which no cell on a drafted face has.
 const BOUND: i64 = -2;
+
+/// The mark of a curved face beside a drafted one.
+const WALL: i64 = -3;
 
 /// Whether the draft refused as `e` may be one the bands build: a drafted face passes one beside
 /// it ([`crate::OffsetRefusal::may_pass_a_neighbour`]).
@@ -90,6 +95,9 @@ fn drafted(
         for &f in &picked {
             mark(b, f, PICKED)?;
         }
+        for &f in &bands.walls {
+            mark(b, f, WALL)?;
+        }
         Ok(Ok::<_, Error>(Some((bands, carried, picked))))
     })??;
     let Some((plan, carried, picked)) = planned else {
@@ -121,7 +129,7 @@ fn drafted(
         for f in b.face_list().to_vec() {
             if let Some(m) = mark_of(b, f) {
                 // (a face left where it was is no draft)
-                whole &= m == BOUND;
+                whole &= matches!(m, BOUND | WALL);
                 unmark(b, f)?;
             }
         }
@@ -132,7 +140,7 @@ fn drafted(
 
 /// The cells of the bands of `side` that lie on the faces `picked` of `part`, which carry their
 /// mark: in the part where the side comes off, in the air where it goes on. `None` where there is
-/// none, and where one reaches a band's own end.
+/// none, and where one reaches a band's own end or round a curved face beside.
 ///
 /// # Errors
 /// Those of the sweeps, the cuts and the booleans.
@@ -196,7 +204,8 @@ enum Lies {
     On,
     /// On none.
     Off,
-    /// On one, and it reaches the band's own end: the band is too short for it.
+    /// On one, and it reaches the band's own end, or round a curved face beside that ends: it is
+    /// not what the draft takes off or puts on.
     Bounded,
 }
 
@@ -214,10 +223,12 @@ fn lies_on(
 ) -> Result<Lies> {
     let (mut on, bounded, points) = with_body("draft_by_bands", cell, |k, b| {
         let (mut on, mut bounded, mut points) = (false, false, Vec::new());
+        let mut walls = Vec::new();
         for f in b.face_list().to_vec() {
             match mark_of(b, f) {
                 Some(PICKED) => on = true,
                 Some(BOUND) => bounded = true,
+                Some(WALL) => walls.push(f),
                 Some(i) => {
                     let band = usize::try_from(i).ok().and_then(|i| side.bands.get(i));
                     if let Some(band) = band {
@@ -234,6 +245,7 @@ fn lies_on(
                 None => {}
             }
         }
+        bounded |= !walls_bound(k, b, &walls)?;
         Ok(Ok::<_, Error>((on, bounded, points)))
     })??;
     for (face, p) in points {
@@ -385,7 +397,7 @@ fn unmark(b: &mut Brep, f: FaceId) -> solidcore::Result<()> {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use crate::blend::{blend, Blend, Corners};
-    use crate::body::{make_box, Body};
+    use crate::body::{make_box, make_cylinder, Body};
     use crate::boolean::boolean;
     use crate::offset::draft;
     use crate::sweep::{extrude, Curve, DraftCorner};
@@ -476,6 +488,35 @@ mod tests {
             // past the corner the step's two pieces beside the post are one
             let joined = usize::from(t > 0.5);
             assert_eq!(body.lock().face_list().len(), count - joined, "{t}");
+        }
+    }
+
+    /// A round boss of radius 9 on a plate, its top tipped by 1 in 2 about a line 28 before its
+    /// axis. The top's low side comes to lie `deep` under the plate's top where the boss is that
+    /// much lower than half of 28 + 9. The draft cuts the boss's own round, down into the plate
+    /// too, and never the plate beside it: where it is refused the part stays as it was.
+    #[test]
+    fn a_round_boss_drafted_past_its_foot_does_not_cut_the_plate_beside_it() {
+        for deep in [1e-4, 0.5, -1.0] {
+            let high = 18.5 - deep;
+            let plate = make_box([-50.0, -40.0, -20.0], [100.0, 80.0, 20.0]).unwrap();
+            let boss = make_cylinder([0.0, 0.0, -10.0], 9.0, 10.0 + high).unwrap();
+            let body = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+            let before = body.volume(1e-10).unwrap();
+            let top = crate::pick::faces(&body, &[[0.1, 0.2, high]], 1e-3)
+                .unwrap()
+                .unwrap();
+            let y = [0.0, 1.0, 0.0];
+            let angle = -0.5_f64.atan();
+            let order = kernel_order(&body);
+            let made = draft(&body, &order, &top, [0.0, 28.0, 0.0], y, y, angle);
+            // (a cut of a hair into the plate may be refused)
+            assert!(made.is_ok() || deep == 1e-4, "{deep}: {made:?}");
+            // the top's middle is 14 lower
+            let took = std::f64::consts::PI * 81.0 * 14.0;
+            let want = if made.is_ok() { before - took } else { before };
+            let after = body.volume(1e-10).unwrap();
+            assert!((after - want).abs() < 1e-6, "{deep}: {after}, not {want}");
         }
     }
 

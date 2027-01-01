@@ -14,6 +14,10 @@
 //! part of the band in the material (or in the air) falls into cells, and the cells that lie on
 //! the face are what comes off (or goes on). An application builds that by booleans.
 //!
+//! A curved face beside is not cut along: it bounds a cell as far as it reaches itself. Where it
+//! ends at a foot and the cell goes on round it (a round boss's drafted top that passes the foot of
+//! the boss), the cell is more than the draft takes off ([`walls_bound`]).
+//!
 //! [`plan`] gives the bands as sweeps of a triangle: its corner on the hinge, where the neutral
 //! plane meets the face, and its two sides up the face and up the drafted face, to one level past
 //! the part. A flat face's runs along the hinge, from the contact with a round drafted with it or
@@ -31,6 +35,7 @@ use crate::query::api_queries::brep_bounding_box;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::face::p2::outer_faceuse;
 use crate::topology::face::p4 as face4;
+use crate::topology::edgeuse::p3::calc_sector_angle;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
 use crate::Result;
 
@@ -46,6 +51,9 @@ const PAST: f64 = 0.25;
 /// The share of its radius on the neutral plane a round keeps at least, old and drafted, within
 /// its band: a band ends short of a cone's apex.
 const KEPT_RADIUS: f64 = 0.05;
+
+/// How near a half turn, in radians, the material at an edge is taken to run smoothly past it.
+const SMOOTH: f64 = 1e-4;
 
 /// How many equal parts of an edge are read for the side of the neutral plane it lies on.
 const READ_ALONG: u32 = 4;
@@ -130,6 +138,8 @@ pub struct Bands {
 pub struct DraftBands {
     /// Each side of the neutral plane the faces reach to.
     pub sides: Vec<Bands>,
+    /// The curved faces beside the drafted ones: a cell must end at them ([`walls_bound`]).
+    pub walls: Vec<FaceId>,
     /// How far past the part a plane that parts the bands must reach from its point.
     pub reach: f64,
     /// The part's tolerance.
@@ -260,6 +270,34 @@ fn beside(b: &Brep, f: FaceId) -> Result<Option<Vec<(EdgeId, FaceId)>>> {
     Ok(Some(out))
 }
 
+/// Whether the faces `walls` bound the solid `b` all along: at each of their edges with another
+/// face the material ends there or turns in behind them. Where it spreads out past one, or runs on
+/// smoothly, the solid reaches round the wall.
+///
+/// # Errors
+/// Those of the topology queries and the edges' sectors.
+pub fn walls_bound(k: &Kernel, b: &mut Brep, walls: &[FaceId]) -> Result<bool> {
+    for &f in walls {
+        let Some(around) = beside(b, f)? else {
+            return Ok(false);
+        };
+        for (e, g) in around {
+            if walls.contains(&g) {
+                continue;
+            }
+            let Some(eu) = edge::primary_edgeuse(b, e)? else {
+                return Ok(false);
+            };
+            let middle = b.edge(e)?.interval.evaluate(0.5);
+            let sector = calc_sector_angle(k, b, eu, middle)?;
+            if (sector - std::f64::consts::PI).abs() <= SMOOTH || is_concave_edge(k, b, e)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// How far `e` reaches below and above the neutral plane.
 fn levels(k: &Kernel, b: &Brep, e: EdgeId, height: impl Fn(Point3) -> f64) -> Result<[f64; 2]> {
     let held = b.edge(e)?;
@@ -368,6 +406,7 @@ pub fn plan(
     // what the faces reach to, and what is beside them on each side
     let mut reached = [false; 2];
     let mut planes: [Vec<[Vec3; 2]>; 2] = [Vec::new(), Vec::new()];
+    let mut walls: Vec<FaceId> = Vec::new();
     // (a positive angle leans the faces in going along the pull)
     let leans_out_above = (draft.angle() < 0.0) != (up.dot(draft.pull()) < 0.0);
     for &(f, ref face) in &faces {
@@ -425,6 +464,9 @@ pub fn plan(
                     .any(|(here, out)| here && concave != out)
                 {
                     return Ok(None);
+                }
+                if !walls.contains(&g) {
+                    walls.push(g);
                 }
             }
         }
@@ -565,6 +607,7 @@ pub fn plan(
     }
     Ok((!sides.is_empty()).then_some(DraftBands {
         sides,
+        walls,
         reach: 4.0 * size + bounds.min.length() + bounds.max.length(),
         tolerance,
     }))
