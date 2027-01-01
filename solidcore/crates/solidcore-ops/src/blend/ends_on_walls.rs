@@ -11,7 +11,6 @@ use solidcore::topology::{edge, vertex, EdgeId};
 use solidcore::{Brep, Kernel};
 
 use super::round_into_wall::{a3, curve, swept};
-use super::separate_runs::blend_a_run_at_a_time;
 use super::take_off::{mark_made, take_off};
 use super::{
     in_turns, native_places, Asked, Blend, BlendOptions, Caps, LaterContact, OntoEarlier,
@@ -192,8 +191,7 @@ pub(super) fn in_turns_onto_walls(
             ..turned
         };
         let Some((out, made, seen)) = in_turns(body, turned, &sequence)? else {
-            // several such corners apart from each other: one at a time
-            return blend_a_run_at_a_time(body, asked, kind, options);
+            return Ok(None);
         };
         if !body.take_from_unchanged(&out, seen) {
             return Err(Error::ChangedMeanwhile);

@@ -8525,49 +8525,7 @@ fn blend_routes(
                 }
                 Ok(None) | Err(_) => {
                     crate::session::note_back(note);
-                    // several runs of edges, where one run's wall is no wall of the others' or
-                    // the walls of all do not go back in one piece: a run at a time
-                    // ([`separate_runs`])
-                    let note = crate::session::note();
-                    let failed = crate::session::failed_so_far();
-                    let asked = Asked {
-                        order,
-                        edges,
-                        each: &each,
-                        edge_turns,
-                        split,
-                    };
-                    let into_material = matches!(
-                        refused,
-                        Error::TooLarge {
-                            why: Some(RoomReason::RunsIntoMaterial),
-                            ..
-                        }
-                    );
-                    match crate::attempts::run_opt("ops.blend.separate_runs", || {
-                        if !into_material || any_swept(turn, edge_turns) {
-                            return Ok(None);
-                        }
-                        separate_runs::blend_a_run_at_a_time(body, asked, kind, options)
-                    }) {
-                        Ok(Some(made)) => {
-                            return Ok(Blended {
-                                dropped: vec![false; edges.len()],
-                                holes: Vec::new(),
-                                made,
-                            });
-                        }
-                        Err(
-                            e @ (Error::Cancelled
-                            | Error::OutOfFuel { .. }
-                            | Error::ChangedMeanwhile),
-                        ) => return Err(e),
-                        Ok(None) | Err(_) => {
-                            crate::session::note_back(note);
-                            crate::session::failure_back(failed);
-                            Err(refused)
-                        }
-                    }
+                    Err(refused)
                 }
             }
         }
@@ -9631,6 +9589,58 @@ fn blend_routes(
                 with_earlier_round(body, asked, options, limit)
             }) {
                 Ok(Some(made)) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
+    let blended = match blended {
+        // several runs of edges that share no corner, where a run's end at a wall has the whole
+        // refused: a run at a time ([`separate_runs`]). Tried after every route above; where it
+        // does not build, the refusal stands
+        Err(
+            refused @ (Error::TooLarge {
+                why: Some(RoomReason::RunsIntoMaterial | RoomReason::RailLeavesFace),
+                ..
+            }
+            | Error::NoRoomBecause {
+                why: RoomReason::RunsIntoMaterial | RoomReason::RailLeavesFace,
+                ..
+            }
+            | Error::BlendFailed {
+                class: solidcore::error::ErrorKind::TrimLeaks,
+                ..
+            }),
+        ) if matches!(kind, Blend::Round | Blend::Chamfer)
+            && in_turn == InTurn::No
+            && corners == Corners::Filled
+            && setbacks.is_empty()
+            && !any_swept(turn, edge_turns) =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.separate_runs", || {
+                separate_runs::blend_a_run_at_a_time(body, asked, kind, options)
+            }) {
+                Ok(Some(made)) => Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                }),
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                     Err(e)
                 }

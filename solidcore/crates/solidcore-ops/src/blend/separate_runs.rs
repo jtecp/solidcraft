@@ -106,6 +106,8 @@ pub(super) fn blend_a_run_at_a_time(
             InTurn::No,
             split,
         ) {
+            // (an edge a run takes away whole is the joint blend's to report)
+            Ok(blended) if blended.dropped.contains(&true) => return Ok(None),
             Ok(blended) => blended.made,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e)
