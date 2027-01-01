@@ -1009,6 +1009,10 @@ fn flat_beside(
         return Ok(None);
     }
     let Some(heights) = face_axial_bounds(body, face, axes.o, axes.axis)? else { return Ok(None) };
+    // A wall further along the same axis (a part mirrored beside itself) is not the profiles'.
+    if !profile_interval_overlaps(plane, regions, axes.o, axes.axis, heights.0 + tol, heights.1 - tol)? {
+        return Ok(None);
+    }
     let surfaces: Vec<Option<Surf>> = (0..brep_face_count(body)?).map(|f| face_surf(body, f)).collect();
     for f in flat::tangent_flats(body, &surfaces, face, axes, outside, span, heights, false, tol) {
         if f.x.abs() > tol * 10.0 {
@@ -4339,6 +4343,48 @@ mod tests {
                 }
                 // One profile over both rounds is not wrapped.
                 assert!(!matches!(infer_cylinder_emboss(&body, &sketch, &[rect(-16., 18.)], depth), Ok(Some(_))));
+            }
+        }
+    }
+
+    /// A part and its twin further along the same axis: the rounds of the twin are on the same
+    /// cylinders, and the profiles wrap over the rounds they lie beside. Volumes as above.
+    #[test]
+    fn rounds_of_a_twin_further_along_the_axis_are_left_out() {
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+        let arc = |x: f64, start: f64| Seg2::Arc { center: Vec2::new(x, -4.), radius: 6., start, sweep: quarter };
+        let segs = vec![
+            line([-14., -10.], [14., -10.]),
+            arc(14., -quarter),
+            line([20., -4.], [20., 10.]),
+            line([20., 10.], [-20., 10.]),
+            line([-20., 10.], [-20., -4.]),
+            arc(-14., std::f64::consts::PI),
+        ];
+        let outline = Region2 { outer: Loop2 { segs }, holes: vec![] };
+        let rect = |x0: f64, x1: f64, y: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x0, -y), Vec2::new(x1, -y), Vec2::new(x1, y), Vec2::new(x0, y)]),
+            holes: vec![],
+        };
+        let part = |outline: Region2, from: f64, to: f64| solidcraft_kernel::extrude(&Plane::XY, &[outline], from, to).unwrap().remove(0);
+        // 20 tall each, with a narrower neck 10 tall between them.
+        let join = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, solidcraft_kernel::BoolOp::Join).unwrap().unwrap();
+        let first = join(&part(outline.clone(), 0., 20.), &part(rect(-10., 10., 5.), 20., 30.));
+        let body = join(&first, &part(outline, 30., 50.));
+        let before = volume(&body);
+        for height in [10., 40.] {
+            let sketch = Plane::new(Vec3::new(0., -10., height), Vec3::X, Vec3::Z).unwrap();
+            for depth in [0.5_f64, -0.5] {
+                let rr: f64 = 6. + depth;
+                let ring = depth.signum() * (rr * rr - 36.).abs() / 12.;
+                // 3 mm on either round, 1 + 4 + 2 mm on the side between them.
+                let regions = [rect(-17., -13., 3.), rect(-2., 2., 3.), rect(12., 17., 3.)];
+                let (_, at) = infer_cylinder_emboss(&body, &sketch, &regions, depth).unwrap().expect("a round is found");
+                let result = emboss_cylinder_at(&body, at, &sketch, &regions, depth).unwrap();
+                assert!(result.shell_count() == 1 && result.validity().is_empty());
+                let (change, want) = (volume(&result) - before, 6. * (6. * ring + 7. * depth));
+                assert!((change - want).abs() < 1e-6, "height {height}, depth {depth}: {change} vs {want}");
             }
         }
     }
