@@ -9,8 +9,8 @@ use solidcore::topology::{edge, EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Vec3};
 
 use super::{
-    blend_impl_in, edge_end_points, native_places, picked_under, same_ends, untagged_under, Asked,
-    Blend, BlendOptions, Corners, EdgeTurn, InTurn, Picked, TurnMade,
+    blend_impl_in, edge_end_points, is_round, native_places, picked_under, same_ends,
+    untagged_under, Asked, Blend, BlendOptions, Corners, EdgeTurn, InTurn, Picked, TurnMade,
 };
 use crate::body::Body;
 use crate::session::{measure_body, with_body};
@@ -112,7 +112,7 @@ pub(super) fn blend_a_run_at_a_time(
             }
             Err(_) => return Ok(None),
         };
-        if !mark_apart(&out, &made)? {
+        if !mark_apart(&out, &made, kind)? {
             return Ok(None);
         }
     }
@@ -177,14 +177,16 @@ fn whole_edges(
 }
 
 /// Marks the faces `made` of `out` as a run's. `false` where one of them shares an edge with a
-/// face an earlier run made.
+/// face an earlier run made, or is one. A flat face is no round ([`is_round`]): it is ground a
+/// round's end was carried on into, which several runs may stand on.
 ///
 /// # Errors
 /// The kernel's, reading and marking the faces.
-fn mark_apart(out: &Body, made: &[usize]) -> Result<bool> {
+fn mark_apart(out: &Body, made: &[usize], kind: Blend) -> Result<bool> {
     with_body("separate_runs", out, |_, b| {
         let faces = b.face_list().to_vec();
         let new: Vec<FaceId> = made.iter().filter_map(|&i| faces.get(i).copied()).collect();
+        let blends = |b: &Brep, f: FaceId| matches!(kind, Blend::Chamfer) || is_round(b, f);
         let earlier = |b: &Brep, f: FaceId| {
             b.entity_attributes(EntityRef::Face(f))
                 .iter()
@@ -192,9 +194,9 @@ fn mark_apart(out: &Body, made: &[usize]) -> Result<bool> {
         };
         for &e in b.edge_list() {
             let beside = edge::faces(b, e, None)?;
-            if beside.iter().any(|f| new.contains(f))
-                && beside.iter().any(|&f| !new.contains(&f) && earlier(b, f))
-            {
+            let beside: Vec<FaceId> = beside.into_iter().filter(|&f| blends(b, f)).collect();
+            let met = |&f: &FaceId| earlier(b, f) && (!new.contains(&f) || is_round(b, f));
+            if beside.iter().any(|f| new.contains(f)) && beside.iter().any(met) {
                 return Ok(Ok::<_, Error>(false));
             }
         }

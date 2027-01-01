@@ -529,6 +529,40 @@ mod tests {
         );
     }
 
+    /// Those two corners on a plate under the block that reaches past it all round: the upright
+    /// round of each run ends on the plate's top, one flat face, which both runs so carry on
+    /// into the foot they open. Flat ground between two rounds does not make them meet.
+    #[test]
+    fn two_runs_of_rounds_that_stand_on_one_flat_face_build_in_one_call() {
+        use std::f64::consts::PI;
+        let size = 1.5_f64;
+        let bar = size.powi(2) * (1.0 - PI / 4.0);
+        let rib_edge = volume(size, |x| size - (size * size - (size - x).powi(2)).sqrt());
+        let corner = rib_edge - bar * size
+            + bar * (20.0 + 10.0 - 2.0 * size)
+            + size.powi(3) * (1.0 - PI / 6.0);
+        let plate = crate::body::make_box([-5.0, -5.0, -2.0], [30.0, 50.0, 2.0]).unwrap();
+        let body = boolean(part(), turned_rib(), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let body = boolean(body, plate, BooleanOp::Union).unwrap().unwrap();
+        let before = body.volume(1e-10).unwrap();
+        let first = [[0.0, 7.0, 10.0], [10.0, 0.0, 10.0], [0.0, 0.0, 5.0]];
+        let at: Vec<[f64; 3]> = first
+            .iter()
+            .copied()
+            .chain(first.iter().map(|[x, y, z]| [20.0 - x, 40.0 - y, *z]))
+            .collect();
+        let edges = crate::pick::edges(&body, &at, 1e-3).unwrap().unwrap();
+        blend(&body, Blend::Round, &edges, &[size], &[], Corners::Filled).unwrap();
+        let took = before - body.volume(1e-10).unwrap();
+        assert!(
+            (took - 2.0 * corner).abs() < 1e-6,
+            "{took}, not {}",
+            2.0 * corner
+        );
+    }
+
     /// A block 20 x 10 x 10 behind y = 0 whose underside is z = 0 from x = 6 on and slants up as
     /// z = (6 - x) / 2 before it, and a rib that carries it on to y = 8 for x up to 6, cut from
     /// below by the plane z = y. At (6, 0, 0) five faces meet: the rib's side and the cut, whose
