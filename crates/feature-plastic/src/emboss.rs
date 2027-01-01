@@ -677,7 +677,7 @@ fn fitted_piece(
 /// on any other face it is projected along the sketch normal.
 pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
     let pieces = emboss_project_pieces(body, face, at, plane, regions, depth, &|_| String::new())?.into_iter().map(|p| p.body).collect();
-    guard("emboss", || apply_pieces(body, pieces, depth))
+    guard("emboss", || apply_pieces(body, pieces, depth).and_then(last_body))
 }
 
 /// Resolve separate crossings by distance to the exact picked face point: the nearest, and the
@@ -763,7 +763,7 @@ fn span(b: solidcraft_geom::Aabb3, o: Vec3, dir: Vec3) -> (f64, f64) {
 
 /// Join (`depth > 0`) or cut the emboss pieces: all at once where they make one tool, else one by
 /// one. Every piece must apply: one that cannot refuses the whole emboss, so no letter goes missing.
-fn apply_pieces(body: &Body, pieces: Vec<Body>, depth: f64) -> Result<Body> {
+fn apply_pieces(body: &Body, pieces: Vec<Body>, depth: f64) -> Result<Vec<EmbossStep>> {
     if pieces.is_empty() {
         return Err(refuse("the profile does not meet the selected face"));
     }
@@ -771,15 +771,30 @@ fn apply_pieces(body: &Body, pieces: Vec<Body>, depth: f64) -> Result<Body> {
     if let Ok(Some(tool)) = solidcraft_kernel::ops::join_pieces(pieces.clone())
         && let Ok(Some(result)) = solidcraft_kernel::boolean(body, &tool, op)
     {
-        return Ok(result);
+        return Ok(vec![EmbossStep { body: result, tool: Some(tool) }]);
     }
-    let mut current = body.clone();
-    for piece in &pieces {
-        current = solidcraft_kernel::boolean(&current, piece, op)
+    let mut steps: Vec<EmbossStep> = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        let result = solidcraft_kernel::boolean(steps.last().map_or(body, |step| &step.body), &piece, op)
             .map_err(|e| KernelError::Failed(format!("emboss: a profile could not be applied to the face: {e}")))?
             .ok_or_else(|| refuse("a profile would leave nothing of the body"))?;
+        steps.push(EmbossStep { body: result, tool: Some(piece) });
     }
-    Ok(current)
+    Ok(steps)
+}
+
+/// One operation of a wrapped emboss. Its body's history is over the body before it (the target,
+/// then each step's) and, where the step joined or cut with one, its tool.
+pub struct EmbossStep {
+    pub body: Body,
+    /// The profiles' solids joined to the body or cut from it; `None` where the faces were put in
+    /// its wall directly.
+    pub tool: Option<Body>,
+}
+
+/// The body the last of `steps` made.
+fn last_body(steps: Vec<EmbossStep>) -> Result<Body> {
+    steps.into_iter().next_back().map(|step| step.body).ok_or_else(|| fail("no result"))
 }
 
 /// Wrap sketch arc length around a cylindrical wall (outside, or a bore), retaining exact radial depth.
@@ -787,11 +802,17 @@ fn apply_pieces(body: &Body, pieces: Vec<Body>, depth: f64) -> Result<Body> {
 /// complete cylinder or sleeve, across its seam as well (the body is turned about its axis to
 /// clear it).
 pub fn emboss_cylinder(body: &Body, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
-    emboss_or_between_rounds(body, None, plane, regions, depth)
+    emboss_or_between_rounds(body, None, plane, regions, depth).and_then(last_body)
 }
 
 /// As [`emboss_cylinder`], requiring the saved selected point to identify that wall.
 pub fn emboss_cylinder_at(body: &Body, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
+    emboss_cylinder_steps_at(body, at, plane, regions, depth).and_then(last_body)
+}
+
+/// As [`emboss_cylinder_at`], with every operation that made the result, in order (at least one):
+/// what the faces of the result came from follows from all of them, not from the last alone.
+pub fn emboss_cylinder_steps_at(body: &Body, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Vec<EmbossStep>> {
     if !at.is_finite() || at.len() > 1e9 {
         return Err(fail("invalid selected face point"));
     }
@@ -800,8 +821,8 @@ pub fn emboss_cylinder_at(body: &Body, at: Vec3, plane: &Plane, regions: &[Regio
 
 /// The wrap onto one wall, or, where that refuses, over both rounds beside the plane the sketch
 /// lies on ([`between_rounds`]). The one wall's refusal stands where there are not two.
-fn emboss_or_between_rounds(body: &Body, at: Option<Vec3>, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
-    match emboss_impl(body, at, plane, regions, depth, false, None).and_then(EmbossOutcome::body) {
+fn emboss_or_between_rounds(body: &Body, at: Option<Vec3>, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Vec<EmbossStep>> {
+    match emboss_impl(body, at, plane, regions, depth, false, None).and_then(EmbossOutcome::steps) {
         Ok(done) => Ok(done),
         Err(why) => match between_rounds(body, at, plane, regions, depth) {
             Ok(Some((done, _))) => Ok(done),
@@ -815,7 +836,7 @@ fn emboss_or_between_rounds(body: &Body, at: Option<Vec3>, plane: &Plane, region
 /// reaches, and all their solids are applied to the body at once. With it, a point on one of the
 /// rounds, for a feature to keep as its pick. `None` where there are not two such rounds, where
 /// `at` is on neither, or where one profile reaches both.
-fn between_rounds(body: &Body, at: Option<Vec3>, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Option<(Body, (usize, Vec3))>> {
+fn between_rounds(body: &Body, at: Option<Vec3>, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Option<(Vec<EmbossStep>, (usize, Vec3))>> {
     if body.is_mesh() || !depth.is_finite() || depth == 0.0 {
         return Ok(None);
     }
@@ -866,25 +887,28 @@ fn between_rounds(body: &Body, at: Option<Vec3>, plane: &Plane, regions: &[Regio
             _ => return Err(fail("unexpected construction result")),
         }
     }
-    let result = guard("emboss", || apply_pieces(body, solids, depth))?;
-    if !result.validity().is_empty() {
+    let steps = guard("emboss", || apply_pieces(body, solids, depth))?;
+    if steps.last().is_none_or(|step| !step.body.validity().is_empty()) {
         return Err(fail("the embossed body is not a closed manifold"));
     }
-    Ok(Some((result, (*first, middle))))
+    Ok(Some((steps, (*first, middle))))
 }
 
 #[allow(clippy::large_enum_variant)] // Body holds a whole body; an emboss returns one once per build
 enum EmbossOutcome {
     Body(Body),
+    /// The body made by joining the profiles' solids or cutting with them ([`apply_pieces`]).
+    Steps(Vec<EmbossStep>),
     /// Each profile's solid, raised or sunk, for a wrap onto a given wall.
     Solids(Vec<Body>),
     Anchor(usize, Vec3),
     NoMatch,
 }
 impl EmbossOutcome {
-    fn body(self) -> Result<Body> {
+    fn steps(self) -> Result<Vec<EmbossStep>> {
         match self {
-            Self::Body(body) => Ok(body),
+            Self::Body(body) => Ok(vec![EmbossStep { body, tool: None }]),
+            Self::Steps(steps) => Ok(steps),
             Self::Solids(_) | Self::Anchor(..) | Self::NoMatch => Err(fail("unexpected qualification result")),
         }
     }
@@ -971,7 +995,7 @@ pub fn infer_cylinder_emboss(body: &Body, plane: &Plane, regions: &[Region2], de
         let one = match emboss_impl(body, None, plane, regions, depth, true, None) {
             Ok(EmbossOutcome::Anchor(index, at)) => Ok(Some((index, at))),
             Ok(EmbossOutcome::NoMatch) => Ok(None),
-            Ok(EmbossOutcome::Body(_) | EmbossOutcome::Solids(_)) => Err(fail("unexpected construction result")),
+            Ok(EmbossOutcome::Body(_) | EmbossOutcome::Steps(_) | EmbossOutcome::Solids(_)) => Err(fail("unexpected construction result")),
             Err(why) => Err(why),
         };
         if runs_on
@@ -1896,11 +1920,11 @@ fn emboss_impl(
             if only.is_some() {
                 return Ok(EmbossOutcome::Solids(cavities));
             }
-            let result = apply_pieces(body, cavities, depth)?;
-            if !result.validity().is_empty() {
+            let steps = apply_pieces(body, cavities, depth)?;
+            if steps.last().is_none_or(|step| !step.body.validity().is_empty()) {
                 return Err(fail("the embossed body is not a closed manifold"));
             }
-            return Ok(EmbossOutcome::Body(result));
+            return Ok(EmbossOutcome::Steps(steps));
         }
         // The sector over every profile met the body: each profile's own solid, exactly as raised
         // or sunk, must not (so text either side of a post, clear of it, is kept).

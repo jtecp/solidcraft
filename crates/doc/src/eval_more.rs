@@ -118,8 +118,12 @@ pub(super) fn eval(
                 // two lines (#12029); a sketch off the wall and every other face are projected.
                 let traced = match solidcraft_feature_plastic::emboss::cylinder_emboss_anchor(&mb.body, hit.face, hit.point) {
                     Ok(at) if solidcraft_feature_plastic::emboss::infer_cylinder_emboss(&mb.body, &plane, &regions, signed)?.is_some() => {
-                        let result = solidcraft_feature_plastic::emboss::emboss_cylinder_at(&mb.body, at, &plane, &regions, signed)?;
-                        Traced::step(result, &[&mb.traced()])
+                        let steps = solidcraft_feature_plastic::emboss::emboss_cylinder_steps_at(&mb.body, at, &plane, &regions, signed)?;
+                        // A step that joined or cut with a tool has its history over the tool too.
+                        steps.into_iter().fold(mb.traced(), |so_far, step| match step.tool {
+                            Some(tool) => Traced::step(step.body, &[&so_far, &Traced::unnamed(tool)]),
+                            None => Traced::step(step.body, &[&so_far]),
+                        })
                     }
                     _ => {
                         let at = solidcraft_feature_plastic::emboss::emboss_anchor(&mb.body, hit.face, hit.point)?;

@@ -3549,6 +3549,42 @@ fn shallow_cylinder_wrap_emboss_and_deboss_keep_distinct_face_names_and_appearan
     }
 }
 
+/// A wrapped emboss that joins its profiles' solids to the body, or cuts them from it, leaves every
+/// other face its exact name: a 30 x 20 x 20 box rounded along two edges, marked over both rounds,
+/// and a drum marked past its top end. Another body shares the plane (and part of the area) of
+/// their bottom faces, and lends them no name.
+#[test]
+fn a_wrap_joined_or_cut_as_solids_keeps_the_names_of_the_other_faces() {
+    let names = |s: &mut Session| -> Vec<(String, bool)> {
+        let faces = run(s, "model.faces", json!({"body": "Part"}))["faces"].as_array().unwrap().clone();
+        faces.iter().map(|f| (f["name"].as_str().unwrap().to_string(), f["exact"] == json!(true))).collect()
+    };
+    for (round, mode) in [(false, "deboss"), (false, "emboss"), (true, "deboss")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"origin": [-20, -20, 0], "length": 60, "width": 60, "height": 5, "body_name": "Base"}));
+        let (sketch, marks) = if round {
+            run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Part", "operation": "new"}));
+            (json!({"origin": [10, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}), vec![[[-3, 15], [3, 25]]])
+        } else {
+            run(&mut s, "solid.box", json!({"origin": [0, 0, 0], "length": 30, "width": 20, "height": 20, "body_name": "Part", "operation": "new"}));
+            run(&mut s, "solid.fillet", json!({"body": "Part", "edges": [[0, 0, 10], [30, 0, 10]], "radius": 6}));
+            (json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}), vec![[[3, 8], [12, 14]], [[18, 8], [27, 14]]])
+        };
+        let before = names(&mut s);
+        assert!(before.iter().all(|(_, exact)| *exact), "{before:?}");
+        run(&mut s, "sketch.create", json!({"plane": sketch, "name": "Mark"}));
+        for [p0, p1] in marks {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.emboss", json!({"sketch": "Mark", "depth": 1, "mode": mode, "targets": ["Part"]}));
+        let after = names(&mut s);
+        for face in &before {
+            assert!(after.contains(face), "{mode}: {face:?} is not in {after:?}");
+        }
+    }
+}
+
 #[test]
 fn projected_emboss_on_a_full_revolve_changes_only_the_sketch_side() {
     use cad_values::Vec3;
