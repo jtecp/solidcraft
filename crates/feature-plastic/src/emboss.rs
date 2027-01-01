@@ -4393,7 +4393,7 @@ mod tests {
         };
         let part = |outline: Region2, from: f64, to: f64| solidcraft_kernel::extrude(&Plane::XY, &[outline], from, to).unwrap().remove(0);
         // 20 tall each, with a narrower neck 10 tall between them.
-        let join = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, solidcraft_kernel::BoolOp::Join).unwrap().unwrap();
+        let join = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, solidcraft_kernel::BoolOp::Union).unwrap().unwrap();
         let first = join(&part(outline.clone(), 0., 20.), &part(rect(-10., 10., 5.), 20., 30.));
         let body = join(&first, &part(outline, 30., 50.));
         let before = volume(&body);
