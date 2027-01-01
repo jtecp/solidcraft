@@ -318,14 +318,40 @@ fn between_feet(
         return Ok(None);
     };
     let past = PAST * section.reach;
+    // (behind the edge there is material where the faces make more than a right angle: there too
+    // the blend ends on the walls, carried on that way)
+    let behind = match w.into.get(1 - i.min(1)) {
+        Some(&other) => section.reach * (-into.dot(other)).max(0.0),
+        None => return Ok(None),
+    };
+    let on_behind = |wall: Option<&WallPiece>, backwards: bool| match wall {
+        Some(&WallPiece::Line { a, b }) if behind > zone => {
+            let run = if backwards { a - b } else { b - a };
+            let deep = run.dot(into);
+            (deep > zone).then(|| run * (-(behind + past) / deep))
+        }
+        _ => Some(into * -(behind + past)),
+    };
+    let (Some(from), Some(to)) = (
+        on_behind(back.last(), true),
+        on_behind(there.first(), false),
+    ) else {
+        return Ok(None);
+    };
+    let (from, to) = (w.start + from, w.end + to);
+    let (from_along, to_along) = ((from - w.start).dot(w.along), (to - w.start).dot(w.along));
+    if from_along + zone >= to_along {
+        return Ok(None);
+    }
+    let (low, high) = (low.min(from_along), high.max(to_along));
     let line = |a: Point3, z: Point3| WallPiece::Line { a, b: z };
-    let (out, over) = (into * -past, up * past);
-    let mut outline = vec![line(w.start + out, w.end + out), line(w.end + out, w.end)];
+    let over = up * past;
+    let mut outline = vec![line(from, to), line(to, w.end)];
     let faces = 3 + there.len() + back.len() + first.corner + last.corner;
     outline.extend(there);
     outline.push(line(last.end, first.end));
     outline.extend(back);
-    outline.push(line(w.start, w.start + out));
+    outline.push(line(w.start, from));
     let mut section = *section;
     section.origin += w.along * (low - past);
     Ok(Some(EndsOnWalls {
