@@ -5140,7 +5140,7 @@ fn an_emboss_sketched_on_a_side_follows_the_rounded_edge_beside_it() {
     let h = std::f64::consts::FRAC_1_SQRT_2;
     let on_round = 32.0 + r * h;
     let end = f64::sqrt(r * r - (r - d) * (r - d));
-    let straight = (end * (r - d) + r * r * (end / r).asin()) / 2.0 - (r - d) * end;
+    let straight = (end * (r - d) + r * r * cad_geom::det::asin(end / r)) / 2.0 - (r - d) * end;
     // The side y = 40 ends at x = 32, where the upright edge's round begins.
     for face in [None, Some([on_round, on_round, 10.0]), Some([20.0, 40.0, 10.0])] {
         let mut s = Session::default();
