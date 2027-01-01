@@ -3299,9 +3299,17 @@ pub fn draft_with(
     {
         return Ok(());
     }
+    // (not upstream) the drafted faces pass a corner they did not reach before, so other faces
+    // meet than did: what lies between the faces and their drafted places comes off or goes on
+    if matches!(&drafted, Err(e) if band::may_build(e))
+        && band::draft_by_bands(body, order, faces, &the_draft, contract)?
+    {
+        return Ok(());
+    }
     drafted
 }
 
+mod band;
 mod run_out;
 mod surface;
 pub use surface::offset_surface;
