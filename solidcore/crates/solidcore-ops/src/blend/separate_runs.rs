@@ -4,17 +4,22 @@
 //! a blend of its own on what the ones before it left, with every route a blend asked alone has,
 //! so the result is that of a feature per run.
 
+use solidcore::blend::run_out::same_volume;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, Behavior};
 use solidcore::topology::{edge, EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Vec3};
 
 use super::{
     blend_impl_in, edge_end_points, is_round, native_places, picked_under, same_ends,
-    untagged_under, Asked, Blend, BlendOptions, Corners, EdgeTurn, InTurn, Picked, TurnMade,
+    untagged_under, Asked, Blend, BlendOptions, Corners, EdgeTurn, InTurn, Picked, SplitEnds,
+    TurnMade,
 };
 use crate::body::Body;
 use crate::session::{measure_body, with_body};
 use crate::{Error, Result};
+
+/// The accuracy the volumes of the two orders are measured to.
+const VOLUME_ACCURACY: f64 = 1e-12;
 
 /// The attribute id of a picked edge's place in the pick ([`Picked`]): its own, since a run may
 /// itself be built in turns, which mark their edges and take their marks off all of them.
@@ -26,7 +31,9 @@ const RUN_MADE_ID: u64 = ids::USER_1 - 16;
 /// The blend of `kind` on `body`, a run of `asked` at a time, in the order the runs were picked
 /// in. The faces made; `body` takes the result. `None`, `body` untouched, where all the edges are
 /// one run, where a run is refused, where a run's edges are no longer whole after the runs before
-/// it, and where its rounds meet theirs.
+/// it, where its rounds meet theirs, and where the runs in the other order do not build or give
+/// another volume: one then rolls on what another leaves or takes away, as the rounds at the top
+/// and the foot of a step lower than both (#40031), and no order is the blend asked for.
 ///
 /// # Errors
 /// The kernel's errors from the edges and the turns; [`Error::ChangedMeanwhile`] where another
@@ -64,6 +71,66 @@ pub(super) fn blend_a_run_at_a_time(
     let Some(last) = run_of.iter().copied().max().filter(|&last| last > 0) else {
         return Ok(None);
     };
+    let in_order = |sequence: &[usize]| {
+        in_sequence(
+            body,
+            (&places, &run_of),
+            (each, edge_turns, split),
+            kind,
+            options,
+            sequence,
+        )
+    };
+    let forwards: Vec<usize> = (0..=last).collect();
+    let Some((out, seen)) = in_order(&forwards)? else {
+        return Ok(None);
+    };
+    let backwards: Vec<usize> = (0..=last).rev().collect();
+    let Some((other, _)) = in_order(&backwards)? else {
+        return Ok(None);
+    };
+    if !same_volume(out.volume(VOLUME_ACCURACY)?, other.volume(VOLUME_ACCURACY)?) {
+        return Ok(None);
+    }
+    let made = with_body("separate_runs", &out, |_, b| {
+        untagged_under(b, RUN_EDGE_ID)?;
+        let mut made = Vec::new();
+        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+            let marks: Vec<AttributeHandle> = b
+                .entity_attributes(EntityRef::Face(f))
+                .iter()
+                .filter(|(_, a)| a.attribute_id() == RUN_MADE_ID)
+                .map(|&(h, _)| h)
+                .collect();
+            if !marks.is_empty() {
+                made.push(i);
+            }
+            for h in marks {
+                b.remove_attribute(EntityRef::Face(f), h)?;
+            }
+        }
+        Ok(Ok::<_, Error>(made))
+    })??;
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(made))
+}
+
+/// The blends of the runs `run_of` the edges of `body` at the native `places`, one after the other
+/// in the order of `sequence`, on a copy: the copy, its faces marked ([`RUN_MADE_ID`]), and what
+/// `body` was when it was taken. `None` as [`blend_a_run_at_a_time`].
+///
+/// # Errors
+/// As [`blend_a_run_at_a_time`].
+fn in_sequence(
+    body: &Body,
+    (places, run_of): (&[usize], &[usize]),
+    (each, edge_turns, split): (&[f64], &[EdgeTurn], SplitEnds),
+    kind: Blend,
+    options: BlendOptions,
+    sequence: &[usize],
+) -> Result<Option<(Body, u64)>> {
     let (out, seen) = body.copy_counted()?;
     let was = with_body("separate_runs", &out, |_, b| {
         let native = b.edge_list().to_vec();
@@ -80,9 +147,9 @@ pub(super) fn blend_a_run_at_a_time(
         }
         Ok(Ok(was))
     })??;
-    for run in 0..=last {
+    for run in sequence {
         let mine: Vec<usize> = (0..places.len())
-            .filter(|&i| run_of.get(i) == Some(&run))
+            .filter(|&i| run_of.get(i) == Some(run))
             .collect();
         let Some(at) = whole_edges(&out, &mine, &was)? else {
             return Ok(None);
@@ -118,29 +185,7 @@ pub(super) fn blend_a_run_at_a_time(
             return Ok(None);
         }
     }
-    let made = with_body("separate_runs", &out, |_, b| {
-        untagged_under(b, RUN_EDGE_ID)?;
-        let mut made = Vec::new();
-        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
-            let marks: Vec<AttributeHandle> = b
-                .entity_attributes(EntityRef::Face(f))
-                .iter()
-                .filter(|(_, a)| a.attribute_id() == RUN_MADE_ID)
-                .map(|&(h, _)| h)
-                .collect();
-            if !marks.is_empty() {
-                made.push(i);
-            }
-            for h in marks {
-                b.remove_attribute(EntityRef::Face(f), h)?;
-            }
-        }
-        Ok(Ok::<_, Error>(made))
-    })??;
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
-    Ok(Some(made))
+    Ok(Some((out, seen)))
 }
 
 /// Where the edges marked for `mine` are in `out`'s edge list now. `None` where one is not there
