@@ -4,6 +4,11 @@
 //! The blend executives end a blend on one face and refuse it there. The blend itself is plain:
 //! it stops on each wall carried on into the part.
 //!
+//! So does an edge that ends in a corner of more than one wall ([`corner_faces`]): an overhanging
+//! rib's edge runs down to the wall the rib stands out from, and there another face of the part
+//! cuts the rib off from below, on the side of the edge's other face. That face cuts the blend
+//! too, and the wall carried on ends it above.
+//!
 //! Not upstream (solidcore's). The walls are ruled square to the face they stand on, so carried
 //! on they are the foot swept into the face's material: the blend takes off what lies within its
 //! section along the edge and under the part of the face between the feet at the edge's two ends
@@ -14,7 +19,7 @@
 //! Deviations: none. No recursion.
 
 use crate::blend::fillet_solver::p5::is_concave_edge;
-use crate::blend::round_into_wall::{edge_point, moved, piece, wall_of, WallPiece};
+use crate::blend::round_into_wall::{edge_point, moved, piece, wall_of, Wall, WallPiece};
 use crate::blend::run_out::{one, RunOut, RunOutKind};
 use crate::blend::straight_wedge::{flat_wedge, StraightWedge};
 use crate::error::Result;
@@ -47,8 +52,8 @@ pub struct EndsOnWalls {
     pub down: Vec3,
     /// How far it is swept.
     pub depth: f64,
-    /// How many faces the part taken off has: one on each face of the edge, the blend's, and one
-    /// on each wall within the band.
+    /// How many faces the part taken off has: one on each face of the edge, the blend's, one on
+    /// each wall within the band, and one on each other face that cuts it at the edge's ends.
     pub faces: usize,
 }
 
@@ -62,6 +67,8 @@ struct Foot {
     span: [f64; 2],
     /// Whether a wall stands up from the face there.
     stands: bool,
+    /// How many faces beside the walls cut the blend at the edge's end ([`corner_faces`]).
+    corner: usize,
 }
 
 /// The foot at `v` on face `i` of `w`: the face's edges from there, each under a wall ruled square
@@ -87,6 +94,7 @@ fn foot(
         end: w.start,
         span: [f64::INFINITY, f64::NEG_INFINITY],
         stands: false,
+        corner: 0,
     };
     let outward = if w.vertices.first() == Some(&v) {
         -1.0
@@ -158,12 +166,90 @@ fn foot(
             return Ok(None);
         }
         if depth > reach {
+            found.corner = corner_faces(k, b, w, i, v, &found, [reach, zone])?;
             return Ok(Some(found));
         }
         ahead = Some(ends);
         (at, last) = (on, e);
     }
     Ok(None)
+}
+
+/// How many faces other than `foot`'s first wall cut the blend at the edge's end `v`: one where
+/// the boundary of the edge's other face leaves `v` under another face than that wall, and runs
+/// on the blend's side of the wall until it is out of the band. None where the two faces end on
+/// the same wall, where the wall is not flat, and where that boundary runs past the wall, ends
+/// within the band or keeps within `zone` of the wall: the blend's pieces are then counted
+/// without it, and one that has more is not taken.
+fn corner_faces(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    i: usize,
+    v: VertexId,
+    foot: &Foot,
+    [reach, zone]: [f64; 2],
+) -> Result<usize> {
+    let (Some(&face), Some(&up), Some(&(first, backwards))) =
+        (w.faces.get(i), w.normals.get(i), foot.edges.first())
+    else {
+        return Ok(0);
+    };
+    let (Some(&other), Some(&into)) = (w.faces.get(1 - i.min(1)), w.into.get(1 - i.min(1))) else {
+        return Ok(0);
+    };
+    let mut walls = edge::faces(b, first, None)?;
+    walls.retain(|&f| f != face);
+    let &[wall] = walls.as_slice() else {
+        return Ok(0);
+    };
+    if !matches!(wall_of(k, b, wall, up)?, Some(Wall::Plane)) {
+        return Ok(0);
+    }
+    let mut next = Vec::new();
+    for e in face_edges(b, other)? {
+        let (s, t) = edge::start_end_vertices(b, e)?;
+        if e != w.edge && (s == Some(v)) != (t == Some(v)) {
+            next.push((e, t == Some(v)));
+        }
+    }
+    let &[(e, turned)] = next.as_slice() else {
+        return Ok(0);
+    };
+    if edge::faces(b, e, None)?.contains(&wall) {
+        return Ok(0);
+    }
+    // the wall's normal, towards the blend
+    let start = edge_point(k, b, first, if backwards { 1.0 } else { 0.0 })?;
+    let end = edge_point(k, b, first, if backwards { 0.0 } else { 1.0 })?;
+    let side = (end - start).cross(up);
+    let length = side.length();
+    if length.is_nan() || length <= zone {
+        return Ok(0);
+    }
+    let inward = if w.vertices.first() == Some(&v) {
+        w.along
+    } else {
+        w.along * -1.0
+    };
+    let side = side
+        / if side.dot(inward) < 0.0 {
+            -length
+        } else {
+            length
+        };
+    for j in 1..=READ_ALONG {
+        let part = f64::from(j) / f64::from(READ_ALONG);
+        let p = edge_point(k, b, e, if turned { 1.0 - part } else { part })?;
+        let ahead = (p - start).dot(side);
+        if ahead < -zone {
+            return Ok(0);
+        }
+        if (p - start).dot(into) > reach + zone {
+            return Ok(usize::from(ahead > zone));
+        }
+    }
+    Ok(0)
 }
 
 /// The pieces of `foot`'s edges on the face of outward normal `up`, from the edge into the face,
@@ -220,8 +306,8 @@ fn between_feet(
         return Ok(None);
     };
     let ([low, near], [far, high]) = (first.span, last.span);
-    // (a plain end is the executives' to settle, and so is a foot of one wall)
-    let turns = |f: &Foot| f.stands && f.edges.len() > 1;
+    // (a plain end is the executives' to settle, and so is a foot of one wall both faces end on)
+    let turns = |f: &Foot| f.stands && f.edges.len() + f.corner > 1;
     if !(turns(&first) || turns(&last)) || near + zone >= far {
         return Ok(None);
     }
@@ -235,7 +321,7 @@ fn between_feet(
     let line = |a: Point3, z: Point3| WallPiece::Line { a, b: z };
     let (out, over) = (into * -past, up * past);
     let mut outline = vec![line(w.start + out, w.end + out), line(w.end + out, w.end)];
-    let faces = 3 + there.len() + back.len();
+    let faces = 3 + there.len() + back.len() + first.corner + last.corner;
     outline.extend(there);
     outline.push(line(last.end, first.end));
     outline.extend(back);
@@ -254,8 +340,9 @@ fn between_feet(
 }
 
 /// The blend of `kind` and size `each` of each of the convex `edges`: straight between flat faces,
-/// with walls square to one of its faces at both ends, at one of them more than one wall within
-/// the band and one that stands up from the face. `None` for any other edges, and for more than
+/// with walls square to one of its faces at both ends, at one of them one that stands up from the
+/// face and more than one wall within the band, or another face that cuts the blend there
+/// ([`corner_faces`]). `None` for any other edges, and for more than
 /// one (their blends could meet).
 ///
 /// # Errors

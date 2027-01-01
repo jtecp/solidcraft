@@ -359,4 +359,96 @@ mod tests {
             assert!((took - want).abs() < 1e-6, "{took}, not {want}");
         }
     }
+
+    /// A block 20 x 10 x 10 behind y = 0 whose underside is z = 0 from x = 6 on and slants up as
+    /// z = (6 - x) / 2 before it, and a rib that carries it on to y = 8 for x up to 6, cut from
+    /// below by the plane z = y. At (6, 0, 0) five faces meet: the rib's side and the cut, whose
+    /// edge runs up from there, the slant, the block's underside and its front.
+    fn overhanging_rib() -> Body {
+        let prism = |points: &[[f64; 3]], along: solidcore::Vec3, length: f64| {
+            let sides: Vec<Curve> = (0..points.len())
+                .map(|i| Curve::Line {
+                    start: points[i],
+                    end: points[(i + 1) % points.len()],
+                })
+                .collect();
+            swept(&sides, along, length).unwrap()
+        };
+        let block = prism(
+            &[
+                [0.0, -10.0, 3.0],
+                [6.0, -10.0, 0.0],
+                [20.0, -10.0, 0.0],
+                [20.0, -10.0, 10.0],
+                [0.0, -10.0, 10.0],
+            ],
+            solidcore::Vec3::new(0.0, 1.0, 0.0),
+            10.0,
+        );
+        let rib = prism(
+            &[
+                [0.0, -5.0, 3.0],
+                [6.0, -5.0, 0.0],
+                [6.0, -5.0, 10.0],
+                [0.0, -5.0, 10.0],
+            ],
+            solidcore::Vec3::new(0.0, 1.0, 0.0),
+            13.0,
+        );
+        let below = prism(
+            &[[-1.0, 0.0, 0.0], [-1.0, 9.0, 9.0], [-1.0, 9.0, 0.0]],
+            solidcore::Vec3::new(1.0, 0.0, 0.0),
+            9.0,
+        );
+        let rib = boolean(rib, below, BooleanOp::Subtract).unwrap().unwrap();
+        boolean(block, rib, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// The rib's lower edge, from (6, 0, 0) to (6, 8, 8), blended down into the corner. With a
+    /// from the rib's side, b from the cut and t along the edge, the part has y = (t - b) / q and
+    /// z = (t + b) / q, q the root of 2. The blend takes b up to g(a), from where both y >= 0 and
+    /// z >= a / 2 hold, t >= max(b, a / q - b), to y = 8, t <= 8 q + b: a length of
+    /// 8 q - max(0, a / q - 2 b). Over b that is 8 q g - (c m - m^2) with c = a / q and
+    /// m = min(g, c / 2), below
+    /// the part's top, z = 10, for a size up to 2 / q.
+    #[test]
+    fn a_blend_runs_down_into_a_corner_of_five_faces() {
+        let q = 2.0_f64.sqrt();
+        for (kind, size) in [
+            (Blend::Chamfer, 0.5),
+            (Blend::Round, 0.5),
+            (Blend::Round, 1.0),
+        ] {
+            let depth = |a: f64| match kind {
+                Blend::Chamfer => size - a,
+                _ => size - (size * size - (size - a).powi(2)).sqrt(),
+            };
+            let slice = |a: f64| {
+                let (g, c) = (depth(a), a / q);
+                let m = g.min(c / 2.0);
+                8.0 * q * g - (c * m - m * m)
+            };
+            // the midpoint rule in the root of a, in which a round's depth is smooth
+            let parts = 200_000;
+            let step = size.sqrt() / f64::from(parts);
+            let want: f64 = (0..parts)
+                .map(|i| (f64::from(i) + 0.5) * step)
+                .map(|u| 2.0 * u * slice(u * u) * step)
+                .sum();
+            let body = overhanging_rib();
+            let before = body.volume(1e-10).unwrap();
+            let edges = crate::pick::edges(&body, &[[6.0, 4.0, 4.0]], 1e-3)
+                .unwrap()
+                .unwrap();
+            let made = blend(&body, kind, &edges, &[size], &[], Corners::Filled)
+                .unwrap()
+                .made;
+            assert!(!made.is_empty(), "{kind:?} {size}");
+            let took = before - body.volume(1e-10).unwrap();
+            assert!(
+                (took - want).abs() < 1e-6,
+                "{kind:?} {size}: {took}, not {want}"
+            );
+        }
+    }
 }
