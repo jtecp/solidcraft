@@ -33,9 +33,9 @@ use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::brep_bounding_box;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::edgeuse::p3::calc_sector_angle;
 use crate::topology::face::p2::outer_faceuse;
 use crate::topology::face::p4 as face4;
-use crate::topology::edgeuse::p3::calc_sector_angle;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
 use crate::Result;
 
