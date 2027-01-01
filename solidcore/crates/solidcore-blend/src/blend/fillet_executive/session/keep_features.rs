@@ -2539,6 +2539,7 @@ impl FilletSession<'_> {
                 continue;
             };
             let (new_faces, _) = merge_on_face(k, sheet, sheet_face, tol, curves, None)?;
+            self.copy_divided_blend_face_mark(sheet, sheet_face, &new_faces)?;
             let mut all = vec![sheet_face];
             all.extend(new_faces);
             for piece in all {
@@ -2715,13 +2716,24 @@ impl FilletSession<'_> {
 
         // the sheet and the bosses' continued walls sewn in, and the body oriented
         let kept_faces = crate::topology::brep::p1::faces(sheet, None)?;
-        crate::blend::feature_executive::copy_faces_carrying(
+        let (sewn_in, _) = crate::blend::feature_executive::copy_faces_carrying(
             k,
             sheet,
             &kept_faces,
             self.objects.target,
             false,
         )?;
+        // the merge's copies carry the marks of the faces the session made; these are copied
+        // with the B-reps' own attributes, which the marks are not among
+        if let Some(serial) = sheet.notify_serial() {
+            for (&from, &to) in kept_faces.iter().zip(&sewn_in) {
+                let key =
+                    crate::topology::brep::p3::topology_ref(serial, EntityRef::Face(from)).key;
+                if let Some(made) = self.blend_face_kind(k, key)? {
+                    self.mark_target_blend_face(k, to, made)?;
+                }
+            }
+        }
         let target_tol = tol;
         let stitched = crate::topology::brep::p4::stitch_faces(
             k,

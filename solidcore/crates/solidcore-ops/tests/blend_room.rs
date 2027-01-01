@@ -7643,3 +7643,24 @@ fn a_chamfer_a_hair_larger_than_the_step_beside_it_builds_on_a_taper_extrusion()
         );
     }
 }
+
+/// A block 20 x 40 x 10 with a fin 10 wide and 0.5 thick on its side x = 20, its lower face 0.5
+/// over the block's edge (20, y, 0), so within a round of 1.5 there: the round is trimmed round the
+/// fin's foot and sewn in, not merged, and the face it made is named all the same. It lies on the
+/// round's middle, (18.5, 1.5) plus 1.5 at 45 degrees, clear of the fin.
+#[test]
+fn a_round_round_a_fin_s_foot_says_which_face_it_made() {
+    let block = make_box([0.0; 3], [20.0, 40.0, 10.0]).unwrap();
+    let fin = make_box([19.0, 15.0, 0.5], [6.0, 10.0, 0.5]).unwrap();
+    let b = boolean::boolean(block, fin, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let edges = [edge_at(&b, [20.0, 20.0, 0.0])];
+    let made = blend(&b, Blend::Round, &edges, &[1.5], &[], Corners::Filled)
+        .unwrap()
+        .made;
+    let diagonal = 1.5 * std::f64::consts::FRAC_1_SQRT_2;
+    let on_round = [18.5 + diagonal, 2.0, 1.5 - diagonal];
+    let round = pick::faces(&b, &[on_round], 1e-6).unwrap().unwrap();
+    assert_eq!((made.len(), &made), (1, &round));
+}
