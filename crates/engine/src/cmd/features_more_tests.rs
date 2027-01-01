@@ -5128,15 +5128,19 @@ fn emboss_text_wraps_across_a_rounded_edge_onto_the_faces_beside_it() {
     assert!(on_round > 0.1 * area && on_round < 0.9 * area, "{on_round} of {area} on the round");
 }
 
-/// A sketch on a flat side whose profiles run on over the rounded edge beside it: with no face
-/// picked, or with the round or the side picked, they follow the round. A rectangle takes its area
-/// times the depth on the side, and times `(r² - (r - d)²) / 2r` on the round.
+/// A sketch on a flat side whose sunk profiles run on over the rounded edge beside it: with the
+/// round or the side picked, they follow the round. A rectangle takes its area times the depth on
+/// the side, and times `(r² - (r - d)²) / 2r` on the round. With no face picked they are cut
+/// straight in from the side: the round falls away by `r - √(r² - u²)` at `u` past the side's end,
+/// so the cut runs out at `u² = r² - (r - d)²`, before the rectangle's end.
 #[test]
 fn an_emboss_sketched_on_a_side_follows_the_rounded_edge_beside_it() {
     let (r, d) = (8.0, 1.0);
     let ring = (r * r - (r - d) * (r - d)) / (2.0 * r);
     let h = std::f64::consts::FRAC_1_SQRT_2;
     let on_round = 32.0 + r * h;
+    let end = f64::sqrt(r * r - (r - d) * (r - d));
+    let straight = (end * (r - d) + r * r * (end / r).asin()) / 2.0 - (r - d) * end;
     // The side y = 40 ends at x = 32, where the upright edge's round begins.
     for face in [None, Some([on_round, on_round, 10.0]), Some([20.0, 40.0, 10.0])] {
         let mut s = Session::default();
@@ -5153,7 +5157,8 @@ fn an_emboss_sketched_on_a_side_follows_the_rounded_edge_beside_it() {
             params["face"] = json!(face);
         }
         run(&mut s, "solid.emboss", params);
-        let want = 5.0 * 4.0 * ring + (3.0 + 2.0) * 4.0 * d;
+        let round = if face.is_some() { 5.0 * 4.0 * ring } else { 4.0 * straight };
+        let want = round + (3.0 + 2.0) * 4.0 * d;
         assert!(rel(before - volume(&mut s), want) < 1e-6, "{face:?}: {} vs {want}", before - volume(&mut s));
         assert!(s.model.state().body("Part").unwrap().body.validity().is_empty(), "{face:?}");
         // The saved feature builds the same again.
