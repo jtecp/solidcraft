@@ -8914,6 +8914,8 @@ fn blend_routes(
             // that built in turns there keeps that result
             // (T-7369) or the vertex an opening's rim touches the chain at, which no corner
             // builds (the floor touching itself there)
+            // or an end on a wall narrower than the round, whose corner has no geometry on that
+            // one face
             let past_opening = in_turn == InTurn::No
                 && kind == Blend::Round
                 && corners == Corners::Filled
@@ -8924,7 +8926,8 @@ fn blend_routes(
                         why: Some(RoomReason::EndOverflowsSideEdge),
                         ..
                     } | Error::BlendFailed {
-                        class: solidcore::error::ErrorKind::Unsupported,
+                        class: solidcore::error::ErrorKind::Unsupported
+                            | solidcore::error::ErrorKind::Failed,
                         ..
                     }
                 );

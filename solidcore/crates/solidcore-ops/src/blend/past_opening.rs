@@ -539,4 +539,103 @@ mod tests {
             assert!(!at_v, "a plan ends at the L's turn: {ends:?}");
         }
     }
+    /// The valley of two slopes z = x/2 and z = y/2, of a plate cut off at x + y = 4, runs up to
+    /// an opening, symmetric about the valley's plane x = y. Its corner at (6, 6) is broken by
+    /// 0.2, and the walls x = 6 and y = 6 beside that break end at 6.6, where the opening widens
+    /// by 1.5. The round along the valley is wider than all of these: it ends on the break, on the
+    /// walls beside it and on the next ones, five walls in all.
+    ///
+    /// With u along and w across the valley seen from above, a vertical section across it is the
+    /// V of slope k = 1/(2 q) each way, q the root of 2, at every u, and the ball's cylinder an
+    /// ellipse of half axes r across and m = r (1 + k^2)^(1/2) up. They touch at w = r sin t,
+    /// tan t = k r / m, so the fill is (k r sin t + m cos t) - m (1 - w^2/r^2)^(1/2) - k |w| high.
+    /// It runs from u = 4 / q to 12.2 / q before the break, |w| <= 0.2 / q, to 6 q + |w| before
+    /// the walls beside it, |w| <= 0.6 / q, and to 6.6 q - |w| before the next ones.
+    #[test]
+    fn a_round_ends_on_a_narrow_break_and_the_short_walls_beside_it() {
+        use crate::blend::blend;
+        use crate::blend::round_into_wall::swept;
+        use crate::sweep::Curve;
+        let prism = |points: &[[f64; 3]], along: solidcore::Vec3, length: f64| {
+            let sides: Vec<Curve> = (0..points.len())
+                .map(|i| Curve::Line {
+                    start: points[i],
+                    end: points[(i + 1) % points.len()],
+                })
+                .collect();
+            swept(&sides, along, length).unwrap()
+        };
+        let slope = |turn: bool| {
+            let at = |[a, z]: [f64; 2]| if turn { [12.0, a, z] } else { [a, 0.0, z] };
+            let section = [[0.0, -2.0], [12.0, -2.0], [12.0, 6.0], [0.0, 0.0]].map(at);
+            let along = if turn {
+                solidcore::Vec3::new(-1.0, 0.0, 0.0)
+            } else {
+                solidcore::Vec3::new(0.0, 1.0, 0.0)
+            };
+            prism(&section, along, 12.0)
+        };
+        let up = solidcore::Vec3::new(0.0, 0.0, 1.0);
+        let start = [[-1.0, -1.0, -3.0], [5.0, -1.0, -3.0], [-1.0, 5.0, -3.0]];
+        let opening = [
+            [6.2, 6.0],
+            [6.6, 6.0],
+            [6.6, 4.5],
+            [13.0, 4.5],
+            [13.0, 13.0],
+            [4.5, 13.0],
+            [4.5, 6.6],
+            [6.0, 6.6],
+            [6.0, 6.2],
+        ]
+        .map(|[x, y]| [x, y, -3.0]);
+        let mut part = boolean(slope(false), slope(true), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        for cut in [&start[..], &opening[..]] {
+            part = boolean(part, prism(cut, up, 12.0), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        let q = 2.0_f64.sqrt();
+        let k = 0.5 / q;
+        for r in [1.5, 2.0] {
+            let body = part.copy().unwrap();
+            let before = body.volume(1e-10).unwrap();
+            let edges = crate::pick::edges(&body, &[[4.0, 4.0, 2.0]], 1e-3)
+                .unwrap()
+                .unwrap();
+            let made = blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("radius {r}: {e:?}"))
+                .made;
+            assert!(!made.is_empty(), "radius {r}");
+            let m = r * (1.0 + k * k).sqrt();
+            let t = (k * r / m).atan();
+            let high =
+                |w: f64| k * r * t.sin() + m * t.cos() - m * (1.0 - (w / r).powi(2)).sqrt() - k * w;
+            let long = |w: f64| (12.2 / q).max(6.0 * q + w).min(6.6 * q - w) - 4.0 / q;
+            // by Simpson's rule between the walls' corners
+            let part = |a: f64, z: f64| {
+                let h = (z - a) / 2000.0;
+                (0..=2000)
+                    .map(|i| {
+                        let w = a + h * f64::from(i);
+                        let weight = match i {
+                            0 | 2000 => 1.0,
+                            i if i % 2 == 1 => 4.0,
+                            _ => 2.0,
+                        };
+                        weight * high(w) * long(w) * h / 3.0
+                    })
+                    .sum::<f64>()
+            };
+            let ends = [0.0, 0.2 / q, 0.6 / q, r * t.sin()];
+            let want = 2.0 * ends.windows(2).map(|e| part(e[0], e[1])).sum::<f64>();
+            let filled = body.volume(1e-10).unwrap() - before;
+            assert!(
+                (filled - want).abs() < 1e-6,
+                "radius {r}: {filled}, not {want}"
+            );
+        }
+    }
 }
