@@ -10,7 +10,8 @@ use solidcore::query::face::p1::point_on_face;
 use super::round_into_wall::{a3, curve, swept};
 use super::take_off::{mark_made, take_off};
 use super::{
-    in_turns, native_places, Asked, Blend, BlendOptions, LaterContact, TurnBuild, Turned, PICKED_ID,
+    in_turns, native_places, Asked, Blend, BlendOptions, LaterContact, OntoEarlier, TurnBuild,
+    TurnFeet, Turned, PICKED_ID,
 };
 use crate::body::{Body, Contract, FinishJudge};
 use crate::boolean::boolean;
@@ -155,6 +156,8 @@ pub(super) fn in_turns_onto_walls(
         tag: PICKED_ID,
         alone: true,
         later_contact: LaterContact::Allow,
+        onto_earlier: OntoEarlier::Allowed,
+        feet: TurnFeet::AsMade,
     };
     let sequence: Vec<usize> = (first..=last).collect();
     let Some((out, made, seen)) = in_turns(body, turned, &sequence)? else {
