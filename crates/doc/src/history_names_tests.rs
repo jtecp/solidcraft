@@ -316,6 +316,29 @@ fn two_rounds_of_one_fillet_made_one_face_are_named_the_same_in_either_order() {
     assert_eq!((m.name.as_str(), m.synonyms.len(), m.aliases.as_slice()), (other, 0, [a.to_string()].as_slice()));
 }
 
+/// An edge a pocket interrupts, chamfered in both places: the two chamfers lie on one plane, and the
+/// kernel makes each of them from both pieces of the edge. Which piece comes first is the kernel's
+/// edge order, so a reference saved by one piece's number finds the chamfer named by the other's, and
+/// that chamfer alone.
+#[test]
+fn a_chamfer_of_an_edge_in_two_pieces_answers_to_the_number_of_either() {
+    let (one, two) = ("F4:blend(F1:+x|F1:+y~1)", "F4:blend(F1:+x|F1:+y~2)");
+    for (first, second) in [(one, two), (two, one)] {
+        let chamfer = merged(named(&[first, second]), 4).unwrap();
+        assert_eq!((chamfer.name.as_str(), chamfer.synonyms.as_slice()), (first, [second.to_string()].as_slice()));
+        let names = qualify([vec![chamfer.clone(), chamfer], named(&["F1:+z", "F1:-z"])].concat(), &[(0, 2), (1, 3)]);
+        for number in [one, two] {
+            assert_eq!(matches(&names, 0, &format!("{number}#[F1:+z]")), Some(Match::Exact), "{first} {number}");
+            assert_eq!(matches(&names, 1, &format!("{number}#[F1:-z]")), Some(Match::Exact), "{first} {number}");
+            assert_ne!(matches(&names, 1, &format!("{number}#[F1:+z]")), Some(Match::Exact), "{first} {number}");
+        }
+    }
+    // Two other edges of one feature, or the same of two features, are no pieces of one edge.
+    for other in ["F4:blend(F1:+x|F1:-y~2)", "F4:blend(F1:+x|F1:+y)", "F5:blend(F1:+x|F1:+y~2)"] {
+        assert!(merged(named(&[one, other]), 4).unwrap().synonyms.is_empty(), "{other}");
+    }
+}
+
 /// A round keeps the names it had before its wall was laid out anew (#26530) when it is joined with
 /// its twin, as it keeps its own; where both took part of the place of one round, the joined one is
 /// still a part. A face joined that is no twin leaves its earlier names behind.

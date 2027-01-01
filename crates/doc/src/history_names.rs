@@ -1516,7 +1516,9 @@ fn merged(names: Vec<Named>, fid: u64) -> Option<Named> {
     // come in the kernel's face order, which round-off far below the tolerance turns round: the
     // first in name order, the order of the edges they round, gives the face its name, and each of
     // them still names it. A face `fid` itself makes of several rounds (the turn of a fillet at a
-    // corner) keeps the first of its edges' names, as saved designs have it.
+    // corner) keeps the first of its edges' names, as saved designs have it. Where those are pieces
+    // of one edge, told apart by their numbers alone (an edge a pocket interrupts, chamfered in both
+    // places), the kernel's edge order says which comes first, so each of them still names it too.
     let own = crate::persistent_name::made_by(&first) == Some(fid);
     let twins = shared.is_none() && !own;
     let name = shared.unwrap_or_else(|| {
@@ -1558,7 +1560,7 @@ fn merged(names: Vec<Named>, fid: u64) -> Option<Named> {
     for n in names {
         let (kept, merged) = if n.name == name {
             (n.synonyms, n.aliases)
-        } else if twins && twin_blends(&n.name, &name) {
+        } else if twins && twin_blends(&n.name, &name) || own && one_edge_in_pieces(&n.name, &name) {
             ([vec![n.name], n.synonyms].concat(), n.aliases)
         } else {
             // Pieces of a face joined again: the face keeps its other round names.
@@ -1584,6 +1586,18 @@ fn merged(names: Vec<Named>, fid: u64) -> Option<Named> {
 fn twin_blends(a: &str, b: &str) -> bool {
     use crate::persistent_name::{is_blend, made_by};
     made_by(a).is_some_and(|feature| made_by(b) == Some(feature)) && is_blend(a) && is_blend(b)
+}
+
+/// Whether `a` and `b` name the rounds (or chamfers) one feature made of two pieces of one edge,
+/// `F4:blend(A|B~1)` and `F4:blend(A|B~2)`.
+fn one_edge_in_pieces(a: &str, b: &str) -> bool {
+    let edge = |name: &str| {
+        let (made, edge) = name.split_once(":blend(")?;
+        let edge = edge.strip_suffix(')')?;
+        let bare = crate::piece_names::strip_edge_number(edge);
+        (bare.len() < edge.len()).then(|| (made.to_string(), bare.to_string()))
+    };
+    edge(a).is_some_and(|one| edge(b) == Some(one))
 }
 
 /// Whether `a` and `b` are names of one face by the names of two rounds joined into one (see

@@ -55,7 +55,7 @@ jobs:
             known: "solidcraft-engine::integration::"
             run: cargo test --profile ci --config 'profile.ci.codegen-units=256' -p solidcraft-engine --test integration --no-fail-fast
           - name: Design properties and text
-            run: cargo test --profile ci -p solidcraft-doc --lib --no-fail-fast -- metadata text_params rename format params profile
+            run: cargo test --profile ci -p solidcraft-doc --lib --no-fail-fast -- metadata text_params rename format params profile history_names name_lookup naming named_projection
           - name: Emboss
             run: cargo test --profile ci -p solidcraft-feature-plastic --lib --no-fail-fast
           - name: Window, saving and design properties
