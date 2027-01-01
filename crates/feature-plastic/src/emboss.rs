@@ -1053,16 +1053,16 @@ fn flat_beside(
 /// As [`infer_cylinder_emboss`], for an emboss with no face picked. Where every wall the sketch
 /// touches is an outside round it touches along the round's edge, the profiles lie on the flat face
 /// beside it, and a raised one that no single round can take is `None`: it is raised flat from that
-/// face, as without the round, and [`stands_off_round`] tells. The wrap is built here to know. With
+/// face, as without the round, and [`stands_off_round`] tells. The wrap is built here to know. A
+/// sunk one there is cut straight in from the flat face: it is wrapped only with a face picked. With
 /// the wall's face and point comes whether the sketch touches its walls on their edges only.
 pub fn infer_unpicked_cylinder_emboss(body: &Body, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Option<(usize, Vec3, bool)>> {
     let found = infer_cylinder_emboss(body, plane, regions, depth);
-    if matches!(found, Ok(None))
-        || !(depth > 0.0)
-        || body.is_mesh()
-        || !guard("cylinder emboss inference", || touches_edges_only(body, plane, regions))?
-    {
+    if matches!(found, Ok(None)) || body.is_mesh() || !guard("cylinder emboss inference", || touches_edges_only(body, plane, regions))? {
         return Ok(found?.map(|(face, at)| (face, at, false)));
+    }
+    if !(depth > 0.0) {
+        return Ok(None);
     }
     let built = found.and_then(|found| match found {
         Some((face, at)) => emboss_cylinder_at(body, at, plane, regions, depth).map(|_| Some((face, at, true))),
