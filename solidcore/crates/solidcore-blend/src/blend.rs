@@ -61,6 +61,7 @@ pub mod open_holes;
 pub mod open_limit;
 pub mod over_rounds;
 pub mod paired_riser;
+pub mod past_flat_end;
 pub mod past_opening;
 pub mod pinched_wall;
 pub mod recess_rim;

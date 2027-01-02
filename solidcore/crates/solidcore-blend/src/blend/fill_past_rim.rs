@@ -152,7 +152,7 @@ impl Piece {
         }
     }
 
-    fn reversed(&self) -> Self {
+    pub(crate) fn reversed(&self) -> Self {
         match *self {
             Self::Line { a, b } => Self::Line { a: b, b: a },
             Self::Arc {
@@ -196,7 +196,7 @@ impl Piece {
 
     /// Twice its share of the loop's signed area (Green's theorem: the integral of
     /// `x dy - y dx` along it).
-    fn twice_area(&self) -> f64 {
+    pub(crate) fn twice_area(&self) -> f64 {
         match *self {
             Self::Line { a, b } => a[0] * b[1] - a[1] * b[0],
             Self::Arc {
@@ -533,7 +533,7 @@ pub(crate) fn seen(frame: &[Vec3; 3], p: Point3) -> [f64; 2] {
 /// line for a plane, an arc for a cylinder, between the edge's ends seen along the frame's
 /// normal and through its middle. `None` where it does not project to one (an arc's ends off
 /// its circle).
-fn piece(
+pub(crate) fn piece(
     k: &Kernel,
     b: &mut Brep,
     e: EdgeId,

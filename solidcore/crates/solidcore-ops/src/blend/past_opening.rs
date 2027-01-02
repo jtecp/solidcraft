@@ -12,11 +12,16 @@
 //! away again. The column's sides are the opening's own walls, so nothing of the fill is left
 //! outside the opening, and the round outside the column is the one on the part before the
 //! opening was cut.
+//!
+//! A convex round that runs off its wall just before a flat end is built the same way on the part
+//! carried on past that end ([`solidcore::blend::past_flat_end`], [`Past::FlatEnd`]).
 
 use solidcore::blend::fill_past_rim::Piece;
+use solidcore::blend::past_flat_end;
 use solidcore::blend::past_opening::{edges_through, join_run_on, plan, PastOpening, Support};
 use solidcore::blend::round_into_wall::{end_points, is_an_end};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
+use solidcore::topology::brep::p5::remove_splits_of_one_surface;
 use solidcore::{EntityRef, Vec3};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
@@ -184,8 +189,67 @@ fn within(column: &Body, s: Support) -> Result<Option<Body>> {
     }
 }
 
+/// Merges the faces carried on into `columns` with the part's own in `filled`: the union keeps
+/// the edge between two pieces of a cylinder where one is held as a spline, and a round's wall is
+/// not to end there. Only edges and vertices on the columns are taken out; the part's own stay.
+///
+/// # Errors
+/// The kernel's, reading the edges and merging the faces.
+fn faces_run_on(filled: &Body, columns: &[Body]) -> Result<()> {
+    let (mids, points) = with_body("round_past_opening", filled, |k, b| {
+        let mut mids = Vec::new();
+        for e in b.edge_list().to_vec() {
+            mids.push(edge_point(k, b, e)?);
+        }
+        let mut points = Vec::new();
+        for v in b.vertex_list().to_vec() {
+            points.push(Some(a3(solidcore::topology::vertex::point(b, v)?)));
+        }
+        Ok(Ok::<_, Error>((mids, points)))
+    })??;
+    let off = |q: &Option<[f64; 3]>| -> Result<bool> {
+        let Some(q) = *q else { return Ok(true) };
+        for col in columns {
+            if col.classify_point(q)? != PointClass::Outside {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let edges_off = mids.iter().map(off).collect::<Result<Vec<_>>>()?;
+    let points_off = points.iter().map(off).collect::<Result<Vec<_>>>()?;
+    with_body("round_past_opening", filled, |k, b| {
+        let kept: Vec<_> = b
+            .edge_list()
+            .iter()
+            .zip(&edges_off)
+            .filter_map(|(&e, &off)| off.then_some(e))
+            .collect();
+        let fixed: Vec<_> = b
+            .vertex_list()
+            .iter()
+            .zip(&points_off)
+            .filter_map(|(&v, &off)| off.then_some(v))
+            .collect();
+        remove_splits_of_one_surface(k, b, Some(&kept), Some(&fixed))?;
+        b.refresh_cached_topology();
+        Ok(Ok::<_, Error>(()))
+    })?
+}
+
+/// What the round is carried on past.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Past {
+    /// A concave round, past the opening its end lies on the wall of.
+    Opening,
+    /// A convex round, past the flat face it ends on beside a smooth edge of its wall
+    /// ([`solidcore::blend::past_flat_end`]), by this many radii.
+    FlatEnd(f64),
+}
+
 /// The concave round of `each` (one radius) on the edges at `edges` of `body` (through
-/// `order`), refused as overflowing its end on an opening's wall, built as the module says.
+/// `order`), refused as overflowing its end on an opening's wall, built as the module says (or a convex one
+/// past its flat end: `past`).
 /// `body` takes the result; the faces the round made, by index in its face list. `None`,
 /// `body` untouched, where the kernel plans no such end, a boolean gives nothing, the edges are
 /// not found again on the filled part, one of them runs on past the openings there into an edge
@@ -201,6 +265,7 @@ pub(super) fn round_past_opening(
     each: &[f64],
     options: BlendOptions,
     split: SplitEnds,
+    past: Past,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&radius) = each.first() else {
         return Ok(None);
@@ -226,7 +291,11 @@ pub(super) fn round_past_opening(
                 _ => return Ok(Ok(None)),
             }
         }
-        let Some(plans) = plan(k, b, &picked, radius)? else {
+        let plans = match past {
+            Past::Opening => plan(k, b, &picked, radius)?,
+            Past::FlatEnd(by) => past_flat_end::plan(k, b, &picked, radius, by)?,
+        };
+        let Some(plans) = plans else {
             return Ok(Ok(None));
         };
         let mut mids = Vec::with_capacity(picked.len());
@@ -260,7 +329,7 @@ pub(super) fn round_past_opening(
         {
             continue;
         }
-        'support: for s in p.supports {
+        'support: for &s in &p.supports {
             // (T-7369) a face whose material the column does not reach (the wall a pocket's
             // rim only touches) fills nothing
             let Some(mut fill) = within(&col, s)? else {
@@ -291,6 +360,9 @@ pub(super) fn round_past_opening(
     }
     if columns.is_empty() {
         return Ok(None);
+    }
+    if matches!(past, Past::FlatEnd(_)) {
+        faces_run_on(&filled, &columns)?;
     }
     // the part's curves the fill cut at the columns' sides, joined again
     let points = with_body("round_past_opening", &filled, |_, b| {
@@ -375,7 +447,11 @@ pub(super) fn round_past_opening(
         };
         let mut inside = false;
         for col in &columns {
-            if col.classify_point(mid)? == PointClass::Inside {
+            // the edges past a flat end lie on the column's sides, which carry the wall on
+            let at = col.classify_point(mid)?;
+            if at == PointClass::Inside
+                || (matches!(past, Past::FlatEnd(_)) && at != PointClass::Outside)
+            {
                 inside = true;
                 break;
             }

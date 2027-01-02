@@ -8938,7 +8938,59 @@ fn blend_routes(
                 // stands, with that note
                 let note = crate::session::note();
                 match crate::attempts::run_opt("ops.blend.round_past_opening", || {
-                    past_opening::round_past_opening(body, order, edges, &each, options, split)
+                    past_opening::round_past_opening(
+                        body,
+                        order,
+                        edges,
+                        &each,
+                        options,
+                        split,
+                        past_opening::Past::Opening,
+                    )
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => crate::session::note_back(note),
+                }
+            }
+            // a convex round whose ball leaves its wall across a smooth edge just before a flat
+            // end, one contact past that end before the other: the round on the part carried on
+            // past the end, then cut back to it ([`past_opening::Past::FlatEnd`])
+            let past_flat_end = in_turn == InTurn::No
+                && kind == Blend::Round
+                && corners == Corners::Filled
+                && edge_turns.is_empty()
+                && matches!(
+                    refused,
+                    Error::TooLarge {
+                        why: None | Some(RoomReason::RunsIntoMaterial | RoomReason::RailLeavesFace),
+                        ..
+                    }
+                );
+            for past in past_flat_end
+                .then_some(solidcore::blend::past_flat_end::PAST)
+                .into_iter()
+                .flatten()
+            {
+                let note = crate::session::note();
+                match crate::attempts::run_opt("ops.blend.round_past_flat_end", || {
+                    past_opening::round_past_opening(
+                        body,
+                        order,
+                        edges,
+                        &each,
+                        options,
+                        split,
+                        past_opening::Past::FlatEnd(past),
+                    )
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {

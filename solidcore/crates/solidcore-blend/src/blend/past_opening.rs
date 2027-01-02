@@ -73,7 +73,7 @@ const BAND_CLEAR: f64 = 1.125;
 /// walls' edges to the floor's outline seen along the walls, in sizes of the part
 /// ([`PastOpening::tolerance`]): the booleans that build the fill rebuild the faces' trims, and
 /// the outline is read from the floor's edges' ends.
-const FIND: f64 = 1e-6;
+pub(super) const FIND: f64 = 1e-6;
 
 /// The material of one of the round's faces carried on across the opening, as a solid
 /// reaching past the column every way.
@@ -140,8 +140,10 @@ pub struct PastOpening {
     /// floor through a thin back wall. `None` when [`Self::levels`]`[0]` already stops at a
     /// perpendicular planar floor, or when the floor has no such bounding surface.
     pub floor_bound: Option<Support>,
-    /// The material of the round's two faces at its end, carried on.
-    pub supports: [Support; 2],
+    /// The material of the round's two faces at its end, carried on; of the one face that leans
+    /// on the end face, for a convex round carried past a flat end
+    /// ([`crate::blend::past_flat_end`]).
+    pub supports: Vec<Support>,
     /// The material of the faces the opening's walls rise to over the floor (the part's top
     /// where the opening was cut down from it): the fill stays below them, within the part's
     /// own outline.
@@ -230,7 +232,7 @@ fn invalid(why: &'static str) -> SolidError {
 /// The material of the face `f` beside the edge use `u` at its parameter `t`, as a solid
 /// reaching past the box of corners `corners` (a cone's ending at its apex where the box
 /// reaches it); `None` for a face not on a plane, cylinder or cone.
-fn support(
+pub(super) fn support(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
@@ -913,7 +915,7 @@ fn plan_at(
             profile,
             levels,
             floor_bound,
-            supports: [*a, *c],
+            supports: vec![*a, *c],
             lids,
             end,
             beyond,
@@ -1101,7 +1103,7 @@ fn beside_end(
         profile,
         levels,
         floor_bound: None,
-        supports: [a, c],
+        supports: vec![a, c],
         lids: Vec::new(),
         end,
         beyond: end + onward * (0.25 * radius),
