@@ -539,7 +539,7 @@ mod tests {
         let corner = rib_edge - bar * size
             + bar * (20.0 + 10.0 - 2.0 * size)
             + size.powi(3) * (1.0 - PI / 6.0);
-        let plate = crate::body::make_box([-5.0, -5.0, -2.0], [30.0, 50.0, 2.0]).unwrap();
+        let plate = make_box([-5.0, -5.0, -2.0], [30.0, 50.0, 2.0]).unwrap();
         let body = boolean(part(), turned_rib(), BooleanOp::Union)
             .unwrap()
             .unwrap();

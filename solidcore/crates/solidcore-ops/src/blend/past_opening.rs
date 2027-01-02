@@ -632,7 +632,7 @@ mod tests {
         use crate::blend::blend;
         use crate::blend::round_into_wall::swept;
         use crate::sweep::Curve;
-        let prism = |points: &[[f64; 3]], along: solidcore::Vec3, length: f64| {
+        let prism = |points: &[[f64; 3]], along: Vec3, length: f64| {
             let sides: Vec<Curve> = (0..points.len())
                 .map(|i| Curve::Line {
                     start: points[i],
@@ -645,13 +645,13 @@ mod tests {
             let at = |[a, z]: [f64; 2]| if turn { [12.0, a, z] } else { [a, 0.0, z] };
             let section = [[0.0, -2.0], [12.0, -2.0], [12.0, 6.0], [0.0, 0.0]].map(at);
             let along = if turn {
-                solidcore::Vec3::new(-1.0, 0.0, 0.0)
+                Vec3::new(-1.0, 0.0, 0.0)
             } else {
-                solidcore::Vec3::new(0.0, 1.0, 0.0)
+                Vec3::new(0.0, 1.0, 0.0)
             };
             prism(&section, along, 12.0)
         };
-        let up = solidcore::Vec3::new(0.0, 0.0, 1.0);
+        let up = Vec3::new(0.0, 0.0, 1.0);
         let start = [[-1.0, -1.0, -3.0], [5.0, -1.0, -3.0], [-1.0, 5.0, -3.0]];
         let opening = [
             [6.2, 6.0],

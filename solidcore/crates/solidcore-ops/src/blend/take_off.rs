@@ -27,7 +27,7 @@ pub(super) fn mark_made(
             if made(k, b, f)? {
                 b.add_attribute(
                     EntityRef::Face(f),
-                    Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, RunOutMade),
+                    Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, RunOutMade(None)),
                 )?;
             }
         }
