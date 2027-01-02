@@ -259,6 +259,47 @@ mod tests {
         close(&body, PART - 30.0 * 12.0 * 6.0 / 2.0 - 10.0 * 2.0 / 2.0);
     }
 
+    /// The block with a top of radius 50 about a line 40 below the plate's, level at its front edge.
+    /// That edge is chamfered from 11 down the front, 1 into the plate, to the point of the round 14
+    /// back and 2 down (14² + 48² = 50²): what touches both there is 11.375 from the front and
+    /// 9.375 from the round, 39 / 48 of the way out to it. What is taken beside the block is a triangle and the
+    /// circle's segment beyond it; past the block, the triangle's corner in the plate: 1 high, and
+    /// 14 wide over the line's 9 of height.
+    #[test]
+    fn a_chamfer_beside_a_round_face_runs_on_too() {
+        let _on = chamfers_run_on(true);
+        let plate = make_box([0.0; 3], [40.0, 20.0, 4.0]).unwrap();
+        let (root, turn) = (2100.0_f64.sqrt(), 0.4_f64.asin());
+        let corners = [
+            [0.0, 20.0, root - 36.0],
+            [0.0, 20.0, 4.0],
+            [0.0, 0.0, 4.0],
+            [0.0, 0.0, 14.0],
+        ];
+        let mut profile = vec![Curve::Arc {
+            center: [0.0, 0.0, -36.0],
+            axis: [-1.0, 0.0, 0.0],
+            reference: [0.0, 0.0, 1.0],
+            radius: 50.0,
+            start: 0.0,
+            end: turn,
+        }];
+        profile.extend(corners.windows(2).map(|w| Curve::Line {
+            start: w[0],
+            end: w[1],
+        }));
+        let block = swept(&profile, solidcore::Vec3::new(1.0, 0.0, 0.0), 30.0).unwrap();
+        let body = boolean(plate, block, BooleanOp::Union).unwrap().unwrap();
+        let whole = 3200.0 + 30.0 * (10.0 * root + 1250.0 * turn - 800.0);
+        close(&body, whole);
+        let edge = edge_at(&body, [15.0, 0.0, 14.0]);
+        let second = ChamferSecond::Distance(9.375);
+        chamfer_sides_facing(&body, &[edge], 11.375, second, [0.0, 0.0, 1.0]).unwrap();
+        let segment = 1250.0 * (0.28_f64.asin() - 0.28);
+        let past = 10.0 * (14.0 / 9.0) / 2.0;
+        close(&body, whole - 30.0 * (77.0 + segment) - past);
+    }
+
     /// A post on the plate past the block is not the plate: the chamfer would cut into it.
     #[test]
     fn a_chamfer_ends_where_the_part_rises_again() {

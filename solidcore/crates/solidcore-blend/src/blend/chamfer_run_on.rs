@@ -4,27 +4,30 @@
 //! part, and leave a small upright wall there that nothing in the part made. The cutter that
 //! takes the chamfer off has nothing to stop it at that wall: it runs out of the part.
 //!
-//! Not upstream (solidcore's). [`open_ends`] finds, before the chamfer, the ends of its edges that
-//! lie in the air: a straight convex edge between flat faces, with no concave edge at that end and
-//! no other chamfered edge. [`run_on`] finds, after it, the chamfer's flat face and the wall: a
-//! flat face through the edge's end that meets the chamfer's face in an inside corner. It lays
-//! out what the cutter takes past the wall, the chamfer's section along the edge's line.
-//! An application takes the part's material within that, and cuts it off where it is the wider
-//! part under the step and no more ([`RunOn::only_narrows`]): where the part rises past the
-//! wall, towards the edge's line, the chamfer would run into something else standing there. One of
-//! the edge's own faces must go on there with the chamfer's long edge on it: where both end at
-//! the wall, as under a lip set in from the sides, the chamfer ends with them.
+//! Not upstream (solidcore's). [`open_ends`] finds, before the chamfer, the ends of its edges
+//! that lie in the air: a straight convex edge between faces that are flat or round along it,
+//! with no concave edge at that end and no other chamfered edge. [`run_on`] finds, after it,
+//! the chamfer's flat face and the wall: a flat face through the edge's end that meets the
+//! chamfer's face in an inside corner. It lays out what the cutter takes past the wall, the
+//! chamfer's section along the edge's line. An application takes the part's material within
+//! that, and cuts it off where it is the wider part under the step and no more
+//! ([`RunOn::only_narrows`]): where the part rises past the wall, towards the edge's line, the
+//! chamfer would run into something else standing there. One of the edge's own faces must go on
+//! there with the chamfer's long edge on it: where both end at the wall, as under a lip set in
+//! from the sides, the chamfer ends with them. The section is laid out with straight sides, so
+//! beside a round face the part must stay clear of that side.
 
-use crate::blend::carried_face::plane_normal;
+use crate::blend::carried_face::{plane_normal, wall_support, SQUARE};
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::round_into_wall::edge_point;
-use crate::blend::straight_wedge::{flat_wedge, StraightWedge};
+use crate::blend::straight_wedge::{wedge_between, StraightWedge};
 use crate::error::Result;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::point_on_face;
+use crate::surface::implicit::AnalyticSupport;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
 
@@ -37,6 +40,39 @@ const PAST: f64 = 0.125;
 /// The least cosine between the edge and the normal of a wall it ends on.
 const CROSSES: f64 = 0.1;
 
+/// One of the edge's faces, in the plane square to the edge.
+#[derive(Debug, Clone, Copy)]
+struct Side {
+    /// The unit direction from the edge into the face, at the edge.
+    into: Vec3,
+    /// The circle of a round face: a point of its axis, and its radius. `None` for a flat face.
+    round: Option<(Point3, f64)>,
+}
+
+impl Side {
+    /// From the edge at `at` to where the plane of unit normal `n`, square to the edge's direction
+    /// `along` and `off` from the edge, meets the face: the nearest such point farther into the
+    /// face than `zone`.
+    fn foot(&self, at: Point3, along: Vec3, n: Vec3, off: f64, zone: f64) -> Option<Vec3> {
+        let Some((axis, radius)) = self.round else {
+            let far = off / self.into.dot(n);
+            return (far.is_finite() && far > zone).then(|| self.into * far);
+        };
+        // the plane's line `from + t across` against the circle
+        let (from, across) = (n * off, n.cross(along));
+        let centre = axis - at;
+        let centre = centre - along * centre.dot(along);
+        let back = from - centre;
+        let half = back.dot(across);
+        let root = (half * half - back.dot(back) + radius * radius).sqrt();
+        [-half - root, -half + root]
+            .into_iter()
+            .map(|t| from + across * t)
+            .filter(|p| p.dot(self.into) > zone)
+            .min_by(|p, q| p.length().total_cmp(&q.length()))
+    }
+}
+
 /// An end of a chamfer's edge that lies in the air.
 #[derive(Debug, Clone, Copy)]
 pub struct OpenEnd {
@@ -46,8 +82,8 @@ pub struct OpenEnd {
     middle: Point3,
     /// The unit direction along the edge, out of it at this end.
     out: Vec3,
-    /// From the edge into each of its faces, square to it.
-    into: [Vec3; 2],
+    /// The edge's faces.
+    sides: [Side; 2],
 }
 
 /// What a chamfer takes off past its edge's end.
@@ -72,6 +108,8 @@ pub struct RunOn {
     wall_normal: Vec3,
     /// How far the edge's line is from the chamfer's face.
     depth: f64,
+    /// For a round face of the edge, the unit normal of the section's straight side beside it.
+    chords: [Option<Vec3>; 2],
     /// How near two points are one.
     zone: f64,
 }
@@ -88,6 +126,15 @@ fn measures(k: &Kernel, b: &mut Brep) -> Result<Option<[f64; 2]>> {
     Ok(Some([size, zone]))
 }
 
+/// The axis's point and the radius of `face` where it is a cylinder along `along`.
+fn round_along(k: &Kernel, b: &Brep, face: FaceId, along: Vec3) -> Result<Option<(Point3, f64)>> {
+    let Some(AnalyticSupport::Cylinder { placement, radius }) = wall_support(k, b, face)? else {
+        return Ok(None);
+    };
+    let square = placement.z_axis().cross(along).length() <= SQUARE;
+    Ok((square && radius > 0.0).then(|| (placement.origin(), radius)))
+}
+
 /// The ends in the air of the edges `edges`, which are to be chamfered together.
 ///
 /// # Errors
@@ -99,11 +146,17 @@ pub fn open_ends(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<Vec<OpenE
     let mut found = Vec::new();
     for &e in edges {
         k.check_cancelled("blend::chamfer_run_on::open_ends")?;
-        let Some(w) = flat_wedge(k, b, e, zone)? else {
+        let holds = |k: &Kernel, b: &Brep, f: FaceId, along: Vec3| {
+            Ok(plane_normal(k, b, f, zone)?.is_some() || round_along(k, b, f, along)?.is_some())
+        };
+        let Some(w) = wedge_between(k, b, e, zone, holds)?.filter(|w| !w.concave) else {
             continue;
         };
-        if w.concave {
-            continue;
+        let mut sides = w.into.map(|into| Side { into, round: None });
+        for (side, f) in sides.iter_mut().zip(w.faces) {
+            if plane_normal(k, b, f, zone)?.is_none() {
+                side.round = round_along(k, b, f, w.along)?;
+            }
         }
         let StraightWedge { start, end, .. } = w;
         for (v, end, out) in [
@@ -120,7 +173,7 @@ pub fn open_ends(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<Vec<OpenE
                     end,
                     middle: start + (w.end - start) * 0.5,
                     out,
-                    into: w.into,
+                    sides,
                 });
             }
         }
@@ -129,13 +182,13 @@ pub fn open_ends(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<Vec<OpenE
 }
 
 /// The flat face that chamfers the edge of `at` in `b`, its normal towards the edge's line, and
-/// how far from the edge it meets each of the edge's faces.
+/// from the edge to where it meets each of the edge's faces.
 fn chamfer_face(
     k: &Kernel,
     b: &mut Brep,
     at: &OpenEnd,
     zone: f64,
-) -> Result<Option<(FaceId, Vec3, [f64; 2])>> {
+) -> Result<Option<(FaceId, Vec3, [Vec3; 2])>> {
     for f in b.face_list().to_vec() {
         let Some(n) = plane_normal(k, b, f, zone)? else {
             continue;
@@ -147,12 +200,15 @@ fn chamfer_face(
             continue;
         };
         let off = (edge_point(k, b, e, 0.0)? - at.middle).dot(n);
-        let [x, y] = at.into.map(|d| off / d.dot(n));
-        if !(x.is_finite() && y.is_finite() && x > zone && y > zone) {
+        let [Some(x), Some(y)] = at.sides.map(|s| s.foot(at.middle, at.out, n, off, zone)) else {
             continue;
+        };
+        // (the far side of a part lies between the lines too, and not at both)
+        let mut whole = true;
+        for on in [(x + y) * 0.5, x, y] {
+            whole = whole && point_on_face(k, b, f, at.middle + on, zone)?.is_some();
         }
-        let on = at.middle + (at.into[0] * x + at.into[1] * y) * 0.5;
-        if point_on_face(k, b, f, on, zone)?.is_some() {
+        if whole {
             let n = if off > 0.0 { -n } else { n };
             return Ok(Some((f, n, [x, y])));
         }
@@ -197,11 +253,7 @@ pub fn run_on(k: &Kernel, b: &mut Brep, at: &OpenEnd) -> Result<Option<RunOn>> {
         return Ok(None);
     };
     // the edge's line and the chamfer's long edges, each where it meets the wall's plane
-    let lines = [
-        at.end,
-        at.end + at.into[0] * feet[0],
-        at.end + at.into[1] * feet[1],
-    ];
+    let lines = [at.end, at.end + feet[0], at.end + feet[1]];
     let crosses = wall_normal.dot(at.out);
     let to_wall = lines.map(|p| (at.end - p).dot(wall_normal) / crosses);
     let first = to_wall.into_iter().fold(f64::INFINITY, f64::min);
@@ -209,8 +261,16 @@ pub fn run_on(k: &Kernel, b: &mut Brep, at: &OpenEnd) -> Result<Option<RunOn>> {
         lines[1] + at.out * to_wall[1],
         lines[2] + at.out * to_wall[2],
     ];
-    let past = PAST * feet[0].max(feet[1]);
+    let past = PAST * feet[0].length().max(feet[1].length());
     let from = at.out * (first - past);
+    let [beside_a, beside_b] = feet.map(|foot| {
+        let n = foot.cross(at.out);
+        n * (1.0 / n.length())
+    });
+    let chords = [
+        at.sides[0].round.map(|_| beside_a),
+        at.sides[1].round.map(|_| beside_b),
+    ];
     Ok(Some(RunOn {
         section: lines.map(|p| p + from),
         along: at.out,
@@ -221,6 +281,7 @@ pub fn run_on(k: &Kernel, b: &mut Brep, at: &OpenEnd) -> Result<Option<RunOn>> {
         wall: at.end,
         wall_normal,
         depth: (at.end - lines[1]).dot(normal),
+        chords,
         zone,
     }))
 }
@@ -251,7 +312,7 @@ impl RunOn {
 
     /// Whether `piece`, the part's material within the sweep, starts at the wall with one of the
     /// chamfer's long edges, stays clear of the edge's line there, and nowhere past the wall comes
-    /// nearer to that line.
+    /// nearer to that line, nor anywhere to the section's side beside a round face.
     ///
     /// # Errors
     /// The kernel's, reading the piece.
@@ -267,6 +328,10 @@ impl RunOn {
                     return Ok(false);
                 }
                 goes_on |= self.feet.iter().any(|&f| (p - f).length() <= self.zone);
+                let beside = |n: Vec3| (p - self.wall).dot(n).abs() <= self.zone;
+                if self.chords.iter().flatten().any(|&n| beside(n)) {
+                    return Ok(false);
+                }
                 let height = (p - self.section[1]).dot(self.normal);
                 anywhere = anywhere.max(height);
                 if past <= self.zone {
