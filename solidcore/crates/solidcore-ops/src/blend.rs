@@ -153,6 +153,7 @@ mod ball_filled;
 mod band_features;
 mod bore_cone;
 mod carry_on;
+mod chamfer_run_on;
 mod consume;
 mod ends_on_walls;
 mod exact_round;
@@ -5236,12 +5237,21 @@ fn blend_impl(
         // a chamfer beside a sliver of a spline face's knots, refused in all these ways: some build
         // only with that face's derivatives from the basis functions there too
         // (tangency-labs/solidcraft#40024)
-        or_differenced_otherwise(
-            body,
-            DifferencedSpans::None,
-            |_, sliver| sliver,
-            || then_at_end_rims(tried, ends_the_work),
-        )
+        let build = || {
+            or_differenced_otherwise(
+                body,
+                DifferencedSpans::None,
+                |_, sliver| sliver,
+                || then_at_end_rims(tried, ends_the_work),
+            )
+        };
+        if setbacks.is_empty() {
+            chamfer_run_on::with_ends_run_on(body, order, edges, options.contract, build, |out| {
+                Some(&mut out.made)
+            })
+        } else {
+            build()
+        }
     } else {
         then_at_end_rims(tried, ends_the_work)
     };
@@ -18772,7 +18782,7 @@ fn chamfer_sides_impl(
         });
         turns.or_refused_as_its_turns(made)
     };
-    match build(body, order, distance) {
+    let whole = || match build(body, order, distance) {
         Err(e @ Error::TooLarge { .. })
             if in_turn == InTurn::No
                 && matches!(second, ChamferSecond::Angle(_))
@@ -18788,7 +18798,8 @@ fn chamfer_sides_impl(
             Err(refused)
         }
         made => made,
-    }
+    };
+    chamfer_run_on::with_ends_run_on(body, order, edges, contract, whole, |()| None)
 }
 
 /// [`chamfer_sides_impl`], in the try its traces end by.
