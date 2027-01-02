@@ -971,6 +971,20 @@ fn tool_on(k: &Kernel, surface: &Surface) -> solidcore::Result<Result<Tool>> {
     })
 }
 
+/// The surface of face `f` of `body` over its own box as a tool.
+///
+/// # Errors
+/// [`Error::Argument`] for a face without a surface and for one a record can't carry; the
+/// kernel's errors.
+pub(crate) fn surface_tool(body: &Body, f: FaceId) -> Result<Tool> {
+    run_on("surface_tool", &[("brep", body)], |k| {
+        match body.lock().face(f)?.surface.as_ref() {
+            Some(surface) => tool_on(k, surface),
+            None => Ok(Err(Error::Argument)),
+        }
+    })?
+}
+
 /// `tool` put onto the solid `target` where it lies a hair off it: each side of its box that runs
 /// along the solid's edges put on them, and the tool kept behind the planes of the solid that such
 /// a side lies in and it passes by a hair ([`solidcore::query::tool_fit::onto_solid`]). Nothing

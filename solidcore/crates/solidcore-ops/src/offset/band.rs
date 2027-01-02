@@ -6,11 +6,13 @@
 
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
 use solidcore::offset::draft::band::{
-    cut_in_two, plan, walls_bound, Band, BandSweep, Bands, DraftBands,
+    cut_in_two, plan, walls_bound, Band, BandSweep, Bands, DraftBands, Outline,
 };
 use solidcore::offset::draft::Draft;
 use solidcore::query::api_queries::face_point_clear_of_edges;
 use solidcore::query::face::p1::{point_inside_face, point_on_face};
+use solidcore::topology::face::p4::vertices as face_vertices;
+use solidcore::topology::vertex::point as vertex_point;
 use solidcore::{Brep, BrepId, EntityRef, FaceId, Point3, Vec3};
 use solidcore_record::brep::Surface as RecordSurface;
 
@@ -20,7 +22,7 @@ use crate::body::{attribute_copies, Body, Contract};
 use crate::boolean::{boolean, boolean_with, union_all};
 use crate::order::Order;
 use crate::session::with_body;
-use crate::split::{split_body, Tool};
+use crate::split::{split_body, surface_tool, Tool};
 use crate::sweep::{extrude, revolve, Curve, DraftCorner};
 use crate::{BooleanOp, Error, Result};
 
@@ -168,33 +170,103 @@ fn cells(
     };
     let mut cells = pieces(within)?;
     for &beside in &side.beside {
-        let tool = plane(beside, plan.span());
-        let mut cut = Vec::with_capacity(cells.len());
+        cells = parted(cells, &plane(beside, plan.span()), plan)?;
+    }
+    if !side.through.is_empty() {
+        // (cutting along a curved surface is slow: only the cells that go on past the face)
+        let (mut past, mut whole) = (Vec::new(), Vec::new());
         for cell in cells {
-            let Some((behind, before)) = split_body(&cell, &tool)? else {
-                cut.push(cell);
-                continue;
-            };
-            // (a plane that misses the cell leaves it whole on both sides)
-            let [whole, one, other] = [&cell, &behind, &before].map(|b| b.volume(VOLUME_SHARE));
-            if !cut_in_two(whole?, [one?, other?]) {
-                cut.push(cell);
-                continue;
+            if goes_on_past(&cell, part, side, plan)? {
+                past.push(cell);
+            } else {
+                whole.push(cell);
             }
-            cut.extend(pieces(behind)?);
-            cut.extend(pieces(before)?);
         }
-        cells = cut;
+        for &wall in &side.through {
+            past = parted(past, &surface_tool(part, wall)?, plan)?;
+        }
+        whole.extend(past);
+        cells = whole;
     }
     let mut kept = Vec::new();
     for cell in cells {
         match lies_on(&cell, part, picked, side, plan)? {
+            // (the curved face's surface ends within the band)
+            Lies::On if !side.through.is_empty() && goes_on_past(&cell, part, side, plan)? => {
+                return Ok(None);
+            }
             Lies::On => kept.push(cell),
             Lies::Off => {}
             Lies::Bounded => return Ok(None),
         }
     }
     Ok((!kept.is_empty()).then_some(kept))
+}
+
+/// `cells`, each that `tool` cuts in two as its pieces.
+///
+/// # Errors
+/// Those of the cuts.
+fn parted(cells: Vec<Body>, tool: &Tool, plan: &DraftBands) -> Result<Vec<Body>> {
+    let mut cut = Vec::with_capacity(cells.len());
+    for cell in cells {
+        match split_body(&cell, tool)? {
+            // (a plane that misses the cell leaves it whole on both sides)
+            Some((behind, before)) if parts(&cell, [&behind, &before], plan.tolerance)? => {
+                cut.extend(pieces(behind)?);
+                cut.extend(pieces(before)?);
+            }
+            _ => cut.push(cell),
+        }
+    }
+    Ok(cut)
+}
+
+/// Whether a cut gave `behind` and `before` as two parts of `cell`, not all of it twice.
+///
+/// # Errors
+/// The kernel's errors from the corners and the volumes.
+fn parts(cell: &Body, [behind, before]: [&Body; 2], tolerance: f64) -> Result<bool> {
+    let outline = |body: &Body| {
+        with_body("draft_by_bands", body, |_, b| {
+            Ok(Ok::<_, Error>(Outline::of(b)?))
+        })?
+    };
+    let sides = [outline(behind)?, outline(before)?];
+    if let Some(told) = outline(cell)?.cut_in_two([&sides[0], &sides[1]], tolerance) {
+        return Ok(told);
+    }
+    let [whole, one, other] = [cell, behind, before].map(|b| b.volume(VOLUME_SHARE));
+    Ok(cut_in_two(whole?, [one?, other?]))
+}
+
+/// Whether a side of `cell` on a band's face is partly on that face of `part` and goes on past
+/// it, as its corners tell: some are on the face and some are not.
+///
+/// # Errors
+/// The kernel's errors from the points.
+fn goes_on_past(cell: &Body, part: &Body, side: &Bands, plan: &DraftBands) -> Result<bool> {
+    let corners = with_body("draft_by_bands", cell, |_, b| {
+        let mut corners: Vec<(FaceId, Point3)> = Vec::new();
+        for f in b.face_list().to_vec() {
+            let place = mark_of(b, f).and_then(|m| usize::try_from(m).ok());
+            if let Some(band) = place.and_then(|i| side.bands.get(i)) {
+                for v in face_vertices(b, f, None, false, None)? {
+                    corners.push((band.face, vertex_point(b, v)?));
+                }
+            }
+        }
+        Ok(Ok::<_, Error>(corners))
+    })??;
+    with_body("draft_by_bands", part, |k, b| {
+        let (mut on, mut past) = (false, false);
+        for (face, p) in corners {
+            let here = point_on_face(k, b, face, p, plan.on_face())?.is_some();
+            on |= here;
+            past |= !here;
+        }
+        Ok(Ok::<_, Error>(on && past))
+    })?
 }
 
 /// Where a cell lies.
@@ -402,7 +474,7 @@ mod tests {
     use crate::offset::draft;
     use crate::sweep::{extrude, Curve, DraftCorner};
     use crate::test_corpus::kernel_order;
-    use crate::BooleanOp;
+    use crate::{BooleanOp, CheckLevel};
 
     const HINGE: f64 = 10.0;
 
@@ -535,6 +607,53 @@ mod tests {
             let corners = [[8.5, -1.0], [HINGE, -1.0], [HINGE, 0.5]];
             posted(plate, cut, BooleanOp::Subtract, &corners)
         });
+    }
+
+    /// The ceiling hollowed by a cylinder of radius 2 along x, its axis at y = -0.5, z = -1: over
+    /// the post it is h(y) = (4 - (y + 0.5)^2)^(1/2) - 1 high. The side leans in under it, so the
+    /// ceiling goes on by its own surface. At y and z the side takes off t z, or all of the
+    /// post's width 0.5 - y there where that is less.
+    #[test]
+    fn a_drafted_side_passes_the_corner_of_a_step_and_a_hollow_ceiling() {
+        let corners = [[8.5, -1.0], [HINGE, -1.0], [HINGE, 0.5]];
+        let hollow = |y: f64| (4.0 - (y + 0.5) * (y + 0.5)).sqrt() - 1.0;
+        for t in [0.3_f64, 0.7, 1.0] {
+            let plate = make_box([0.0, -5.0, 0.9], [20.0, 5.0, 4.1]).unwrap();
+            let pi = std::f64::consts::PI;
+            let sides = [0.0, pi].map(|start| Curve::Arc {
+                center: [-1.0, -0.5, -1.0],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 1.0, 0.0],
+                radius: 2.0,
+                start,
+                end: start + pi,
+            });
+            let along = [1.0, 0.0, 0.0];
+            let tool = extrude(&sides, along, 30.0, 0.0, DraftCorner::default(), true).unwrap();
+            let plate = boolean(plate, tool, BooleanOp::Subtract).unwrap().unwrap();
+            let step = make_box([0.0, 0.0, 0.3], [20.0, 5.0, 4.7]).unwrap();
+            let body = posted(plate, step, BooleanOp::Union, &corners);
+            let before = body.volume(1e-10).unwrap();
+            let faces = crate::pick::faces(&body, &[[HINGE, -0.5, -1.0]], 1e-3)
+                .unwrap()
+                .unwrap();
+            let up = [0.0, 0.0, 1.0];
+            let order = kernel_order(&body);
+            draft(&body, &order, &faces, [0.0; 3], up, up, t.atan()).unwrap();
+            assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{t}");
+            let took = body.volume(1e-10).unwrap() - before;
+            let parts = 2000;
+            let share = |i: i32| (f64::from(i) + 0.5) / f64::from(parts);
+            let over = |y: f64| -> f64 {
+                let high = hollow(y) - 0.3;
+                let part = |i| (t * (0.3 + high * share(i))).min(0.5 - y);
+                (0..parts).map(part).sum::<f64>() * high / f64::from(parts)
+            };
+            let above: f64 = (0..parts).map(|i| over(-share(i))).sum();
+            let whole = |d: f64| 0.5 * (1.5 - d) * (1.5 - d);
+            let want = sum(t, [-3.0, 0.3], &whole) - above / f64::from(parts);
+            assert!((took - want).abs() < 1e-6, "{t}: {took}, not {want}");
+        }
     }
 
     /// The same corner passed by a side that a round of radius 1 joins to a second side, y = -4:

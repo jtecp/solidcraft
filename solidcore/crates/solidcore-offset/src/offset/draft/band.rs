@@ -14,9 +14,12 @@
 //! part of the band in the material (or in the air) falls into cells, and the cells that lie on
 //! the face are what comes off (or goes on). An application builds that by booleans.
 //!
-//! A curved face beside is not cut along: it bounds a cell as far as it reaches itself. Where it
-//! ends at a foot and the cell goes on round it (a round boss's drafted top that passes the foot of
-//! the boss), the cell is more than the draft takes off ([`walls_bound`]).
+//! A curved face beside is not cut along where it bounds the band: it does as far as it reaches
+//! itself. Where it ends at a foot and the cell goes on round it (a round boss's drafted top that
+//! passes the foot of the boss), the cell is more than the draft takes off ([`walls_bound`]). One
+//! that goes on into the band, as the curved ceiling over a post whose side leans in under it,
+//! parts the bands as a plane does, by its own surface as far as that
+//! reaches ([`Bands::through`]).
 //!
 //! [`plan`] gives the bands as sweeps of a triangle: its corner on the hinge, where the neutral
 //! plane meets the face, and its two sides up the face and up the drafted face, to one level past
@@ -131,6 +134,8 @@ pub struct Bands {
     /// The planes of the flat faces beside the drafted ones, each by its point nearest the part's
     /// middle and its unit normal: the bands are cut into cells along them.
     pub beside: Vec<[Vec3; 2]>,
+    /// The curved faces beside that go on into the bands: their surfaces part the cells too.
+    pub through: Vec<FaceId>,
 }
 
 /// A plan of the draft's bands ([`plan`]).
@@ -144,6 +149,17 @@ pub struct DraftBands {
     pub reach: f64,
     /// The part's tolerance.
     pub tolerance: f64,
+}
+
+/// How far off the drafted face, in tolerances, a corner of a cut cell still counts as on it.
+const ON_FACE: f64 = 10.0;
+
+impl DraftBands {
+    /// Within what distance a cell's corner is on the face drafted.
+    #[must_use]
+    pub fn on_face(&self) -> f64 {
+        ON_FACE * self.tolerance
+    }
 }
 
 /// How far inside a band's side on its face, in tolerances, a point is looked for that tells
@@ -170,6 +186,48 @@ impl DraftBands {
 #[must_use]
 pub fn cut_in_two(whole: f64, [one, other]: [f64; 2]) -> bool {
     one + other <= 1.5 * whole
+}
+
+/// What tells a solid from a part of it without measuring either: its corners, and how many edges
+/// and faces it has.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outline {
+    corners: Vec<Point3>,
+    counts: [usize; 2],
+}
+
+impl Outline {
+    /// The outline of `b`.
+    ///
+    /// # Errors
+    /// Those of the vertices' points.
+    pub fn of(b: &Brep) -> Result<Self> {
+        let corners = b.vertex_list().iter().map(|&v| vertex::point(b, v));
+        Ok(Self {
+            corners: corners.collect::<Result<_>>()?,
+            counts: [b.edge_list().len(), b.face_list().len()],
+        })
+    }
+
+    /// Whether a plane or surface cut this solid in two, given what the cut gave on each side: a
+    /// corner is missing from one of them, or else both are the whole solid. `None` where that
+    /// does not tell.
+    #[must_use]
+    pub fn cut_in_two(&self, sides: [&Self; 2], tolerance: f64) -> Option<bool> {
+        let has =
+            |side: &Self, p: Point3| side.corners.iter().any(|&q| (q - p).length() <= tolerance);
+        if self
+            .corners
+            .iter()
+            .any(|&p| sides.iter().any(|side| !has(side, p)))
+        {
+            return Some(true);
+        }
+        sides
+            .iter()
+            .all(|side| side.counts == self.counts)
+            .then_some(false)
+    }
 }
 
 /// Two unit directions square to the unit `normal` and to each other, right-handed with it.
@@ -438,8 +496,7 @@ fn contacts(
 /// The bands of the draft `draft` of the faces `picked` of the solid `b`. `None` where the plan
 /// does not apply: a drafted face that is neither flat nor a round about the neutral plane's
 /// normal, whole or between two flat walls it touches that are drafted too, in one piece or more; two
-/// drafted faces that meet in any other way; a curved face beside a drafted one that would go on
-/// into its band; and a round that comes near its apex within the part's drafted height.
+/// drafted faces that meet in any other way; and a round that comes near its apex within the part's drafted height.
 ///
 /// # Errors
 ///
@@ -490,6 +547,7 @@ pub fn plan(
     // what the faces reach to, and what is beside them on each side
     let mut reached = [false; 2];
     let mut planes: [Vec<[Vec3; 2]>; 2] = [Vec::new(), Vec::new()];
+    let mut through: [Vec<FaceId>; 2] = [Vec::new(), Vec::new()];
     let mut walls: Vec<FaceId> = Vec::new();
     // (a positive angle leans the faces in going along the pull)
     let leans_out_above = (draft.angle() < 0.0) != (up.dot(draft.pull()) < 0.0);
@@ -542,14 +600,16 @@ pub fn plan(
                 let concave = is_concave_edge(k, b, e)?;
                 let [below, above] = on;
                 let out = [!leans_out_above, leans_out_above];
-                if [below, above]
-                    .into_iter()
-                    .zip(out)
-                    .any(|(here, out)| here && concave != out)
-                {
-                    return Ok(None);
+                let mut goes_on = false;
+                for ((side, here), out) in through.iter_mut().zip([below, above]).zip(out) {
+                    if here && concave != out {
+                        if !side.contains(&g) {
+                            side.push(g);
+                        }
+                        goes_on = true;
+                    }
                 }
-                if !walls.contains(&g) {
+                if !goes_on && !walls.contains(&g) {
                     walls.push(g);
                 }
             }
@@ -653,7 +713,8 @@ pub fn plan(
     }
 
     let mut sides = Vec::new();
-    for (i, (side, beside)) in [-1.0, 1.0].into_iter().zip(planes).enumerate() {
+    let parting = planes.into_iter().zip(through);
+    for (i, (side, (beside, through))) in [-1.0, 1.0].into_iter().zip(parting).enumerate() {
         let (Some(&cap), Some(&here)) = (caps.get(i), reached.get(i)) else {
             return Ok(None);
         };
@@ -712,6 +773,7 @@ pub fn plan(
             adds: leans_out_above == (side > 0.0),
             bands,
             beside,
+            through,
         });
     }
     Ok((!sides.is_empty()).then_some(DraftBands {
