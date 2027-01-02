@@ -205,6 +205,90 @@ enum Hinged {
     },
 }
 
+impl Hinged {
+    /// Whether the other is the same round: one cone about one axis, to `tolerance`.
+    fn same_round(&self, other: &Self, up: Vec3, tolerance: f64) -> bool {
+        match (self, other) {
+            (
+                Self::Round {
+                    centre,
+                    radius,
+                    slopes: [slope, _],
+                },
+                Self::Round {
+                    centre: c,
+                    radius: r,
+                    slopes: [s, _],
+                },
+            ) => {
+                (*c - *centre).cross(up).length() <= tolerance
+                    && (r - radius).abs() <= tolerance
+                    && (s - slope).abs() <= SAME_DIRECTION
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The part of the turn `turn` from the direction `from` that each of `pieces` of the round about
+/// the axis through `centre` takes up, each to half way to the next: the piece, the unit direction
+/// its part starts at and the part's angle. `None` where two pieces lie over each other.
+fn parted(
+    k: &Kernel,
+    b: &Brep,
+    pieces: &[FaceId],
+    (centre, axis, radius): (Point3, Vec3, f64),
+    (from, turn): (Vec3, f64),
+    tolerance: f64,
+) -> Result<Option<Vec<(FaceId, Vec3, f64)>>> {
+    let across = axis.cross(from);
+    let mut spans = Vec::with_capacity(pieces.len());
+    for &f in pieces {
+        let (mut first, mut last) = (turn, 0.0_f64);
+        for e in face4::edges(b, f, None, false, None)? {
+            let held = b.edge(e)?;
+            let Some(curve) = held.curve.as_ref() else {
+                continue;
+            };
+            let (t0, t1) = (held.interval.min(), held.interval.max());
+            for i in 0..=READ_ALONG {
+                let part = f64::from(i) / f64::from(READ_ALONG);
+                let u = curve.evaluate_point(k, t0 + (t1 - t0) * part)? - centre;
+                // (measured from half way round, where no piece is a whole turn away)
+                let at = det::atan2(u.dot(across), u.dot(from));
+                let at = if at < 0.5 * turn - std::f64::consts::PI {
+                    at + std::f64::consts::TAU
+                } else {
+                    at
+                };
+                first = first.min(at);
+                last = last.max(at);
+            }
+        }
+        spans.push((f, first, last));
+    }
+    spans.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut out = Vec::with_capacity(spans.len());
+    let mut start = 0.0;
+    for (i, &(f, _, last)) in spans.iter().enumerate() {
+        let end = match spans.get(i + 1) {
+            Some(&(_, next, _)) if (next - last) * radius <= tolerance => return Ok(None),
+            Some(&(_, next, _)) => 0.5 * (last + next),
+            None => turn,
+        };
+        if end - start <= LEAST_TURN {
+            return Ok(None);
+        }
+        out.push((
+            f,
+            from * det::cos(start) + across * det::sin(start),
+            end - start,
+        ));
+        start = end;
+    }
+    Ok(Some(out))
+}
+
 /// What [`hinged`] finds of `f`: `None` for a face that is neither flat nor a round or cone about
 /// the neutral plane's normal, and for one that cannot be drafted.
 fn hinged(k: &Kernel, b: &Brep, f: FaceId, draft: &Draft) -> Result<Option<Hinged>> {
@@ -353,9 +437,9 @@ fn contacts(
 
 /// The bands of the draft `draft` of the faces `picked` of the solid `b`. `None` where the plan
 /// does not apply: a drafted face that is neither flat nor a round about the neutral plane's
-/// normal, whole or between two flat walls it touches that are drafted too; two drafted faces
-/// that meet in any other way; a curved face beside a drafted one that would go on into its band;
-/// and a round that comes near its apex within the part's drafted height.
+/// normal, whole or between two flat walls it touches that are drafted too, in one piece or more; two
+/// drafted faces that meet in any other way; a curved face beside a drafted one that would go on
+/// into its band; and a round that comes near its apex within the part's drafted height.
 ///
 /// # Errors
 ///
@@ -493,6 +577,7 @@ pub fn plan(
         });
     }
     let mut starts = Vec::new();
+    let mut turned: Vec<FaceId> = Vec::new();
     for &(f, ref face) in &faces {
         let Hinged::Round {
             centre,
@@ -502,11 +587,29 @@ pub fn plan(
         else {
             continue;
         };
-        let Some(touching) = contacts(k, b, f, picked, (centre, up, radius), tolerance)? else {
-            return Ok(None);
-        };
+        if turned.contains(&f) {
+            continue;
+        }
+        // (a round that a step parts is drafted piece by piece)
+        let pieces: Vec<FaceId> = faces
+            .iter()
+            .filter(|(_, other)| face.same_round(other, up, tolerance))
+            .map(|&(g, _)| g)
+            .collect();
+        turned.extend(&pieces);
+        let mut touching: Vec<(FaceId, Vec3)> = Vec::new();
+        for &g in &pieces {
+            let Some(found) = contacts(k, b, g, picked, (centre, up, radius), tolerance)? else {
+                return Ok(None);
+            };
+            for (wall, to) in found {
+                if !touching.iter().any(|&(h, _)| h == wall) {
+                    touching.push((wall, to));
+                }
+            }
+        }
         match *touching.as_slice() {
-            [] => {
+            [] if pieces.len() == 1 => {
                 // a whole round: its boundary runs all round it, with no edge up its side
                 for (e, _) in beside(b, f)?.unwrap_or_default() {
                     if edge::start_vertex(b, e)? != edge::end_vertex(b, e)? {
@@ -520,7 +623,13 @@ pub fn plan(
                     return Ok(None);
                 }
                 let turn = det::atan2(turning.abs(), one.dot(other));
-                starts.push((f, if turning > 0.0 { one } else { other }, turn));
+                let from = if turning > 0.0 { one } else { other };
+                let Some(parts) =
+                    parted(k, b, &pieces, (centre, up, radius), (from, turn), tolerance)?
+                else {
+                    return Ok(None);
+                };
+                starts.extend(parts);
                 for (wall, to) in [(g, one), (h, other)] {
                     let along = faces.iter().find_map(|(x, y)| match y {
                         Hinged::Flat { hinge, along, .. } if *x == wall => Some((*hinge, *along)),

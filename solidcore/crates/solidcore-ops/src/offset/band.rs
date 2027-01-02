@@ -578,4 +578,62 @@ mod tests {
             assert!((took - want).abs() < 1e-7, "{t}: {took}, not {want}");
         }
     }
+
+    /// The same with a slot of width 0.2 up the middle of the round, which parts it in two: the
+    /// slot's floor is 0.2 outside the round's axis, and its walls and floor stay where they are.
+    #[test]
+    fn two_sides_and_a_round_a_slot_parts_pass_a_corner() {
+        const HALF: f64 = 0.1;
+        const FLOOR: f64 = 0.2;
+        for t in [0.3_f64, 0.7] {
+            let body = on_post(&[[5.5, -4.0], [HINGE, -4.0], [HINGE, 0.5]]);
+            let edge = crate::pick::edges(&body, &[[HINGE, -4.0, -1.0]], 1e-3)
+                .unwrap()
+                .unwrap();
+            blend(&body, Blend::Round, &edge, &[1.0], &[], Corners::Filled).unwrap();
+            let half = 0.5_f64.sqrt();
+            // (out from the round's axis and across the slot)
+            let at = |out: f64, across: f64| {
+                let [x, y] = [out + across, across - out].map(|v| v * half);
+                [HINGE - 1.0 + x, -3.0 + y, -3.0]
+            };
+            let corners = [
+                at(FLOOR, -HALF),
+                at(3.0, -HALF),
+                at(3.0, HALF),
+                at(FLOOR, HALF),
+            ];
+            let sides: Vec<Curve> = (0..4)
+                .map(|i| Curve::Line {
+                    start: corners[i],
+                    end: corners[(i + 1) % 4],
+                })
+                .collect();
+            let up = [0.0, 0.0, 1.0];
+            let slot = extrude(&sides, up, 4.0, 0.0, DraftCorner::default(), true).unwrap();
+            let body = boolean(body, slot, BooleanOp::Subtract).unwrap().unwrap();
+            let before = body.volume(1e-10).unwrap();
+            let [near, far] = [0.5, 0.75_f64.sqrt()];
+            let at = [
+                [HINGE, -2.0, -1.0],
+                [HINGE - 1.0 + far, -3.0 - near, -1.0],
+                [HINGE - 1.0 + near, -3.0 - far, -1.0],
+                [8.0, -4.0, -1.0],
+            ];
+            let faces = crate::pick::faces(&body, &at, 1e-3).unwrap().unwrap();
+            let order = kernel_order(&body);
+            draft(&body, &order, &faces, [0.0; 3], up, up, t.atan()).unwrap();
+            let took = body.volume(1e-10).unwrap() - before;
+            let section = |d: f64| {
+                let r = 1.0 - d;
+                let corner = (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+                let slot = HALF * (r * r - HALF * HALF).sqrt() + r * r * (HALF / r).asin()
+                    - 2.0 * HALF * FLOOR;
+                0.5 * (4.5 - 2.0 * d) * (4.5 - 2.0 * d) - corner - slot
+            };
+            let before_step = |d: f64| section(d) - 0.5 * (0.5 - d).max(0.0).powi(2);
+            let want = sum(t, [-3.0, 0.3], &section) + sum(t, [0.3, 1.0], &before_step);
+            assert!((took - want).abs() < 1e-7, "{t}: {took}, not {want}");
+        }
+    }
 }
