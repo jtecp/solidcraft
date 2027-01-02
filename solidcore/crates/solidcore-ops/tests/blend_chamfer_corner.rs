@@ -5205,43 +5205,12 @@ fn a_chamfer_round_a_slot_in_a_cylinder_has_its_size_in_the_middle_of_the_round_
     }
 }
 
-/// A chamfer of `slotted` by `depth`, all but the slot's own depth, is built whole or refused with
-/// a size that fits, and one half as large is built. Both take off half the square of their size
-/// for each length of edge and a little more the larger they are, as the edge bends round the
-/// slot, the cylinder away from it and the chamfer runs on past a picked end: up to 6 % here. A
-/// round end too small by 6 to 22 % makes it less.
-fn full_or_refused(
-    slotted: &Body,
-    depth: f64,
-    what: &str,
-    chamfered: &dyn Fn(f64) -> solidcore_ops::Result<Body>,
-) {
-    let before = slotted.volume(1e-10).unwrap();
-    let share = |size: f64, b: &Body| {
-        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
-        (before - b.volume(1e-10).unwrap()) / (size * size)
-    };
-    let half = depth / 2.0;
-    let small = chamfered(half).unwrap_or_else(|e| panic!("{what}: {e:?}"));
-    let small = share(half, &small);
-    match chamfered(depth) {
-        Err(Error::TooLarge { size, .. }) => {
-            assert!(size > 0.9 * depth && size < depth, "{what}: {size}");
-        }
-        Err(e) => panic!("{what}: {e:?}"),
-        Ok(b) => {
-            let more = share(depth, &b) / small - 1.0;
-            assert!((0.0..0.1).contains(&more), "{what}: {more} more");
-        }
-    }
-}
-
 /// A slot that runs out at the end of a cylinder, as deep as the chamfer round its rim: the sides
 /// keep the size by offsets that leave the middle of the round end 6 to 18 % too small, where the
-/// cylinder does not bend across it. Such a chamfer is built whole or refused with a size that
-/// fits, picked with both sides or with one, and never built too small. A smaller one is built.
+/// cylinder does not bend across it. Such a chamfer is refused with a size that fits, picked with
+/// both sides or with one, and never built too small. A smaller one is built.
 #[test]
-fn a_chamfer_as_deep_as_a_slot_that_runs_out_is_not_built_too_small() {
+fn a_chamfer_as_deep_as_a_slot_that_runs_out_is_refused_not_built_too_small() {
     use solidcore_ops::BooleanOp;
     all_fixes();
     for (r, width, depth) in [
@@ -5287,7 +5256,24 @@ fn a_chamfer_as_deep_as_a_slot_that_runs_out_is_not_built_too_small() {
                 let second = ChamferSecond::Distance(size);
                 chamfer_sides_facing(&b, picked, size, second, up).map(|()| b)
             };
-            full_or_refused(&slotted, depth, &what, &chamfered);
+            match chamfered(depth) {
+                Err(Error::TooLarge { size, .. }) => {
+                    assert!(size > 0.9 * depth && size < depth, "{what}: {size}");
+                }
+                other => panic!("{what}: {:?}", other.map(|_| "built")),
+            }
+            let b = chamfered(depth / 2.0).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            // across the middle of the round end the cylinder is straight: half the square of the
+            // size comes off there
+            let thin = 0.02;
+            let across = |b: &Body| {
+                let slab = make_box([-thin / 2.0, y, 8.2], [thin, 9.0, 9.0]).unwrap();
+                let part = combine(b.copy().unwrap(), slab, BooleanOp::Intersect);
+                part.volume(1e-10).unwrap() / thin
+            };
+            let share = (across(&slotted) - across(&b)) / (depth * depth / 8.0);
+            assert!((share - 1.0).abs() < 0.02, "{what}: {share} in the middle");
         }
     }
 }
@@ -5295,7 +5281,7 @@ fn a_chamfer_as_deep_as_a_slot_that_runs_out_is_not_built_too_small() {
 /// The same where the slot ends in one quarter round, from one side to the other's line, or in a
 /// point of two arcs: with one side picked, its arc is the chain's end. The offsets of the side left
 /// the arc up to 22 % too small, the more so the further it turns. As deep as the slot such a
-/// chamfer is built whole or refused with a size that fits. A smaller one is built.
+/// chamfer is refused with a size that fits. A smaller one is built.
 #[test]
 fn a_chamfer_of_a_slot_that_ends_in_a_point_is_not_built_too_small_along_its_arc() {
     use solidcore_ops::BooleanOp;
@@ -5348,7 +5334,14 @@ fn a_chamfer_of_a_slot_that_ends_in_a_point_is_not_built_too_small_along_its_arc
             let second = ChamferSecond::Distance(size);
             chamfer_sides_facing(&b, &chain, size, second, up).map(|()| b)
         };
-        full_or_refused(&slotted, depth, name, &chamfered);
+        match chamfered(depth) {
+            Err(Error::TooLarge { size, .. }) => {
+                assert!(size > 0.9 * depth && size < depth, "{name}: {size}");
+            }
+            other => panic!("{name}: {:?}", other.map(|_| "built")),
+        }
+        let b = chamfered(depth / 2.0).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{name}");
     }
 }
 

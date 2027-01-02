@@ -950,6 +950,17 @@ fn note_narrow_rim(
     Ok(())
 }
 
+/// What [`one_offset_strays`] measures an edge against.
+struct OneOffset<'a> {
+    /// The wedge the chain's offsets hold the size at.
+    anchor: f64,
+    /// The least part of the size asked that is not too small.
+    least: f64,
+    /// The chain's edges, where the edge may be the chain's last; `None` where it must run from
+    /// one of the edges with the offsets to another.
+    chain: Option<&'a [EdgeId]>,
+}
+
 /// Whether the offsets of a chain's edges between planes, which hold `size` at their wedge
 /// `anchor`, leave a setback less than `least` of the one asked, or as much past it, on
 /// the chain's edge `id`, which runs from one of those edges, `straight`, to another: a round run
@@ -970,8 +981,13 @@ fn one_offset_strays(
     straight: &[EdgeId],
     middle: Option<f64>,
     size: ChamferSize,
-    (anchor, least): (f64, f64),
+    against: &OneOffset,
 ) -> Result<bool> {
+    let OneOffset {
+        anchor,
+        least,
+        chain,
+    } = *against;
     let ChamferSize::Distances(asked) = size else {
         return Ok(false);
     };
@@ -986,6 +1002,19 @@ fn one_offset_strays(
         let (from, to) = edge::start_end_vertices(b, other)?;
         for (at, v) in held.iter_mut().zip([start, end]) {
             *at |= from == Some(v) || to == Some(v);
+        }
+    }
+    if let (Some(chain), true) = (chain, held != [false; 2]) {
+        // an end where the chain goes no further meets no other offsets
+        let mut free = [true; 2];
+        for &other in chain.iter().filter(|&&other| other != id) {
+            let (from, to) = edge::start_end_vertices(b, other)?;
+            for (at, v) in free.iter_mut().zip([start, end]) {
+                *at &= from != Some(v) && to != Some(v);
+            }
+        }
+        for (at, free) in held.iter_mut().zip(free) {
+            *at |= free;
         }
     }
     if held != [true; 2] {
@@ -2739,8 +2768,12 @@ impl FilletSession<'_> {
                     .copied()
                     .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
                 let own = wedges.get(index).copied();
-                let at = (wedge, NARROW_RIM);
-                if one_offset_strays(k, target, id, &straight, own, size, at)? {
+                let at = OneOffset {
+                    anchor: wedge,
+                    least: NARROW_RIM,
+                    chain: None,
+                };
+                if one_offset_strays(k, target, id, &straight, own, size, &at)? {
                     super::note_open_chain_stationwise();
                     varying_chain = true;
                     wedge = own.ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
@@ -3211,14 +3244,14 @@ impl FilletSession<'_> {
         };
         // Such an edge that runs round a corner from one neighbour to another holds its sizes at
         // every station with offsets of its own, where its neighbours' would leave it narrower in
-        // its middle.
+        // its middle. Where that was refused, its chain keeps the straight sections: on its
+        // neighbours' offsets a chamfer that does not fit would be built too small there.
         let mut round: Vec<Option<ChamferDefinition>> = vec![None; edges.len()];
+        let mut plain = vec![false; edges.len()];
         for (index, &id) in edges.iter().enumerate() {
-            let (true, ChainMember::Varies, Some(own)) = (
-                own_sections::taken(),
-                member(index),
-                built.get(index).copied().flatten(),
-            ) else {
+            let (ChainMember::Varies, Some(own)) =
+                (member(index), built.get(index).copied().flatten())
+            else {
                 continue;
             };
             let beside: Vec<usize> = (0..edges.len())
@@ -3240,8 +3273,16 @@ impl FilletSession<'_> {
             let size = value(OP_ALONG, sizes, index)?;
             let middle = wedges.get(index).copied();
             let target: &mut crate::Brep = &mut *self.objects.target;
-            let at = (wedge, TRUE_RIM);
-            if !one_offset_strays(k, target, id, &ends, middle, size, at)? {
+            let whole: Vec<EdgeId> = (0..edges.len())
+                .filter(|&i| chains.get(i) == chains.get(index))
+                .filter_map(|i| edges.get(i).copied())
+                .collect();
+            let at = OneOffset {
+                anchor: wedge,
+                least: TRUE_RIM,
+                chain: Some(&whole),
+            };
+            if !one_offset_strays(k, target, id, &ends, middle, size, &at)? {
                 continue;
             }
             // a station reads its offsets at its feet's normals: the setbacks on the straight
@@ -3263,7 +3304,11 @@ impl FilletSession<'_> {
             if !offsets_clear_axes(k, target, id, in_middle)? {
                 continue;
             }
-            if let (Some(slot), Some(made)) = (round.get_mut(index), made) {
+            if !own_sections::taken() {
+                if let Some(slot) = plain.get_mut(index) {
+                    *slot = true;
+                }
+            } else if let (Some(slot), Some(made)) = (round.get_mut(index), made) {
                 own_sections::note_taken();
                 *slot = Some(made);
             }
@@ -3341,7 +3386,10 @@ impl FilletSession<'_> {
             let whole_chain = chain_takes_curved(
                 (0..edges.len())
                     .filter(|&other| chains.get(other) == chains.get(index))
-                    .map(member),
+                    .map(|other| match plain.get(other) {
+                        Some(true) => ChainMember::Straight,
+                        _ => member(other),
+                    }),
                 chain_tol,
             );
             let (chamfer, on_curve) = match (curved, whole_chain) {
