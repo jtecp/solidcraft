@@ -61,7 +61,7 @@ jobs:
           - name: Window, saving and design properties
             # A test build trusts the saved model it wrote only with this feature, which the engine's
             # tests switch on in a run of the whole workspace.
-            run: cargo test --profile ci --config 'profile.ci.codegen-units=256' -p solidcraft-ui-egui -p solidcraft-io --features solidcraft-io/trust-unknown-source --lib --no-fail-fast -- also_export design_properties export_name toolbar save
+            run: cargo test --profile ci --config 'profile.ci.codegen-units=256' -p solidcraft-ui-egui -p solidcraft-io --features solidcraft-io/trust-unknown-source --lib --no-fail-fast -- also_export design_properties export_name toolbar save a_chamfer_
           - name: Lists of texts
             run: cargo xtask lists && cargo xtask i18n
           - name: Lints

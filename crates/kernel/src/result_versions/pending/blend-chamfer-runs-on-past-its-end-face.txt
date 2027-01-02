@@ -1,1 +1,0 @@
-blend: a chamfer deeper than a step below its edge runs on out of the wider part under the step, instead of ending on the step's end face carried down into it
