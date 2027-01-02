@@ -952,6 +952,7 @@ mod tests {
                         measure: crate::ChamferMeasure::NEW,
                         corner: crate::ChamferCorner::Mitre,
                         overflow: crate::FilletOverflow::NEW_CHAMFER,
+                        run_on: false,
                     },
                     Some(&format!("Chamfer{k}")),
                 )

@@ -5667,6 +5667,7 @@ fn chamfer_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
             measure: solidcraft_doc::ChamferMeasure::NEW,
             corner,
             overflow,
+            run_on: bool_(p, "run_on").unwrap_or(false),
         },
     )?;
     tell_moved_picks(&mut out, &picks.moved, picked_edges);

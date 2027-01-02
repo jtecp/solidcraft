@@ -357,6 +357,13 @@ pub fn chamfers_as_before_scope(as_before: bool) -> solidcore_ops::ChamfersAsBef
     solidcore_ops::chamfers_as_before(as_before)
 }
 
+/// Every chamfer this thread makes until the returned scope is dropped runs on past the ends of
+/// its edges, out of the wider part under a step, where `run_on`. With none held, or `false`, it
+/// ends on the step's end face carried down into that part.
+pub fn chamfers_run_on_scope(run_on: bool) -> solidcore_ops::ChamfersRunOnScope {
+    solidcore_ops::chamfers_run_on(run_on)
+}
+
 /// Constant-radius fillet of the edges nearest to the given points. A radius too large for the
 /// faces around the edges is refused with [`KernelError::TooLarge`] ([`fillet_max`] finds the
 /// largest that works).

@@ -17958,6 +17958,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             {
                 d.extra.insert("corner".into(), json!(corner.word()));
             }
+            // whether the chamfer runs on past its edges' ends (off, the default, is not sent)
+            if let FeatureKind::Chamfer { run_on: true, .. } = &f.kind {
+                d.extra.insert("run_on".into(), json!(true));
+            }
             // the fillet's own turn, so editing it keeps it: Auto, the dialog's default, is not sent
             if let FeatureKind::Fillet { turn, .. } = &f.kind {
                 use solidcraft_engine::doc::FilletTurn;

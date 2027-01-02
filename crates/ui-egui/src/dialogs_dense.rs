@@ -1659,6 +1659,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 };
                 options.push(Field::toggle("keep_edges", "ui.fair_keep_edges", &mut keep_edges).enabled(applies).with_help(help));
             }
+            // Whether a chamfer runs on past its edges' ends: kept in `extra` as the command's `run_on`.
+            let ran_on = d.extra.get("run_on").and_then(Value::as_bool).unwrap_or(false);
+            let mut run_on = ran_on;
+            if *chamfer {
+                options.push(Field::toggle("run_on", "ui.chamfer_run_on", &mut run_on).with_help(tr!("ui.chamfer_run_on_tip")));
+            }
             options.push(Field::toggle("preview", "Preview", &mut d.preview_enabled).with_help(tr!("ui.fillet_options_tip")));
             options.push(
                 Field::toggle("color_edges", "ui.fillet_color_edges", &mut app.preferences.hover_edge_lit)
@@ -1667,6 +1673,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             render(host, [Field::section("fillet_options", "Options", true, options)]);
             if keep_edges != kept_edges {
                 d.extra.insert("overflow".into(), json!(if keep_edges { "keep_edges" } else { "roll_past" }));
+            }
+            if run_on != ran_on {
+                d.extra.insert("run_on".into(), json!(run_on));
             }
             if !*chamfer && matches!(rtype, 2 | 4) {
                 enter |= variable_fillet_rows(host, &app.session, &mut d.extra, rtype, radius, &mut d.mode_drafts.fillet_stations);
@@ -5445,6 +5454,45 @@ mod tests {
         h.frames(4);
         let taken = whole - volume(&h);
         assert!((taken - 175.0).abs() < 1e-6, "took {taken}");
+    }
+
+    /// The Chamfer window offers to run on past the edge's end, off for a new chamfer. A block
+    /// 10 x 10 x 5 on a plate as wide and 2 high that is 5 longer, chamfered 6 along the block's
+    /// top edge: 1 deep into the plate. Its section goes along the block, 6 x 6 / 2 x 10 = 180,
+    /// and when on, its tip of 1 x 1 / 2 through the 5 of plate past the block too. Editing it
+    /// keeps the choice.
+    #[test]
+    fn a_chamfer_runs_on_past_its_edges_end_when_asked_in_its_window() {
+        const TOGGLE: &str = "dialog:checkbox:Run on past the end";
+        for on in [false, true] {
+            let mut h = Harness::new();
+            h.call("ui.resize", json!({"width":1400,"height":1000}));
+            h.app.run("solid.box", json!({"length":15,"width":10,"height":2,"corner":[0,0,0]})).unwrap();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":5,"corner":[0,0,2],"operation":"join"})).unwrap();
+            let volume = |h: &Harness| crate::open_meshing::session_world(&h.app.session).body("Body1").unwrap().measure().unwrap().volume;
+            let whole = volume(&h);
+            h.app.session.selection = vec![edge_sel(&h.app.session, Vec3::new(5.0, 0.0, 7.0)).unwrap()];
+            h.step(&json!({"start":"solid.chamfer"})).unwrap();
+            h.frames(4);
+            if let Some(Dialog { kind: Kind::Fillet { radius, .. }, .. }) = h.app.dialog.as_mut() {
+                *radius = "6 mm".into();
+            }
+            h.frames(3);
+            if on {
+                h.step(&json!({"click":{"handle": TOGGLE}})).unwrap();
+                h.frames(3);
+            }
+            h.step(&json!({"widget":"OK"})).unwrap();
+            h.frames(4);
+            let taken = whole - volume(&h);
+            let want = if on { 182.5 } else { 180.0 };
+            assert!((taken - want).abs() < 1e-6, "{on}: took {taken}");
+            let saved = h.app.session.doc.features.last().unwrap().id;
+            h.app.edit_feature(saved);
+            h.frames(4);
+            let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            assert_eq!(commands.first().unwrap().1["params"].get("run_on"), on.then_some(&json!(true)), "{commands:?}");
+        }
     }
 
     /// Setback shows the command's default as an editable length that follows the radius until

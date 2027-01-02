@@ -10829,6 +10829,33 @@ fn large_inner_box_chamfers_add_four_triangular_prisms() {
     assert!((after - before - added).abs() < 0.01, "before {before}, after {after}, expected addition {added}");
 }
 
+/// A chamfer 6 deep along the top of a block 10 x 10 x 5 on a plate that runs 5 on past it cuts 1
+/// into the plate. It ends at the block's end, 6 x 6 / 2 x 10 off, unless `run_on` takes the tip of
+/// its section, 1 x 1 / 2, out of the 5 of plate there too. So does one of two distances.
+#[test]
+fn a_chamfer_runs_on_out_of_the_plate_under_a_step_when_asked() {
+    for (extra, want) in [
+        (json!({}), 180.0),
+        (json!({"run_on": false}), 180.0),
+        (json!({"run_on": true}), 182.5),
+        // 6 down and 3 back: the tip is 1 high and 1 / 2 wide
+        (json!({"run_on": true, "distance": 3, "distance2": 6}), 91.25),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":15,"width":10,"height":2,"corner":[0,0,0]}));
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":5,"corner":[0,0,2],"operation":"join"}));
+        let before = volume(&mut s);
+        let mut p = json!({"edges": [[5, 0, 7]], "distance": 6});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "solid.chamfer", p);
+        let removed = before - volume(&mut s);
+        assert!((removed - want).abs() < 1e-6, "{extra}: removed {removed} vs {want}");
+        let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+        let on = saved.to_string().contains("\"run_on\":true");
+        assert_eq!(on, extra.get("run_on") == Some(&json!(true)), "{saved}");
+    }
+}
+
 #[test]
 fn chamfer_picked_where_a_line_meets_a_tangent_arc_takes_the_whole_rim() {
     let mut s = stadium_block();

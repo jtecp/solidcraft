@@ -669,6 +669,12 @@ chamfers only, so the row is greyed out for a chamfer with two distances or an a
 into what stands beyond it. On, it ends on the face's far edge, and what lies beyond stays as it is.
 It works for one edge with equal distances so far and is greyed out otherwise.
 
+**Run on past the end** in the Chamfer dialog is for an edge that ends on a step, with a chamfer deep
+enough to cut into the wider part under that step. Off, the default, the chamfer ends at the step
+there too and leaves a small upright wall. On, it runs on through the wider part until it leaves it.
+It works for straight edges between flat faces, and ends at the step where the part rises again
+behind it.
+
 To round only the edge where two faces meet, pick those two faces in **Fillet** and turn on
 **Between faces**. Pick both faces on one solid. By default Fillet rounds eligible
 boundary edges on both faces. It skips smooth joins, so a plate with rounded outer edges

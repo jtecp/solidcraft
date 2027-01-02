@@ -293,6 +293,7 @@ pub use blend::StepFailure;
 pub use blend::Turn;
 pub use blend::FIT_CANDIDATES;
 pub use blend::{chamfers_as_before, ChamfersAsBeforeScope};
+pub use blend::{chamfers_run_on, ChamfersRunOnScope};
 pub use blend::{estimated_sizes, with_estimated_sizes};
 pub use blend::{no_other_run_ons, NoOtherRunOnsScope};
 pub use blend::{open_holes_ordered, OpenHole};

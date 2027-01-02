@@ -1752,6 +1752,13 @@ pub struct ChamferParams {
     pub corner: Option<ChamferCornerParam>,
     #[serde(default)]
     pub overflow: Option<ChamferOverflowParam>,
+    /// Carry the chamfer on past an edge's end where the edge ends on a step and the chamfer is
+    /// deep enough to cut into the wider part under it: true takes off what its section meets
+    /// there too, out to that part's end; false ends it on the step's end face carried down, which
+    /// leaves a small upright wall. It applies to straight edges between flat faces, and only where
+    /// the part does not rise again past the step. Default: false.
+    #[serde(default)]
+    pub run_on: Option<bool>,
     /// The feature, by id or name, that the chamfer goes right after in the timeline, as
     /// `solid.fillet`'s `after`.
     #[serde(default)]

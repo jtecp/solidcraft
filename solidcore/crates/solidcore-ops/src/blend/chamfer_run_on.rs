@@ -20,8 +20,33 @@ use crate::sweep::Curve;
 use crate::{BooleanOp, Error, Result};
 
 thread_local! {
+    /// This thread's chamfers run on past their edges' ends ([`chamfers_run_on`]).
+    static RUN_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether a chamfer is being built that runs its ends on once it is whole.
     static WITHIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What [`chamfers_run_on`] holds: this thread's chamfers are made so until it is dropped, when
+/// the setting before it comes back.
+#[derive(Debug)]
+#[must_use = "the setting holds only while the scope is kept"]
+pub struct ChamfersRunOnScope {
+    before: bool,
+}
+
+impl Drop for ChamfersRunOnScope {
+    fn drop(&mut self) {
+        RUN_ON.with(|c| c.set(self.before));
+    }
+}
+
+/// Every chamfer this thread makes until the returned scope is dropped runs on past the ends of its
+/// edges, out of the wider part under a step, where `run_on`. With none held, or `false`, it ends
+/// on the step's end face carried down into that part.
+pub fn chamfers_run_on(run_on: bool) -> ChamfersRunOnScope {
+    ChamfersRunOnScope {
+        before: RUN_ON.with(|c| c.replace(run_on)),
+    }
 }
 
 /// Puts [`WITHIN`] back.
@@ -34,7 +59,7 @@ impl Drop for Within {
 }
 
 /// `build`, the chamfer of `body`'s edges `edges` (through `order`, or the body's own edge order),
-/// with its ends run on past their edges. `made_of` gives the faces it made, where its answer
+/// with its ends run on past their edges where that is asked ([`chamfers_run_on`]). `made_of` gives the faces it made, where its answer
 /// names them, by index in `body`'s native face list; they are named anew after a cut.
 /// A chamfer built within another is a step of it: only the whole one's ends are run on.
 ///
@@ -49,7 +74,7 @@ pub(super) fn with_ends_run_on<T>(
     build: impl FnOnce() -> Result<T>,
     made_of: impl Fn(&mut T) -> Option<&mut Vec<usize>>,
 ) -> Result<T> {
-    if WITHIN.with(|c| c.replace(true)) {
+    if !RUN_ON.with(std::cell::Cell::get) || WITHIN.with(|c| c.replace(true)) {
         return build();
     }
     let _within = Within;
@@ -206,6 +231,7 @@ mod tests {
     /// high and 1 wide, runs to the plate's end at x = 40.
     #[test]
     fn a_chamfer_runs_on_out_of_the_plate_under_its_block() {
+        let _on = chamfers_run_on(true);
         let body = part();
         let edge = edge_at(&body, [15.0, 0.0, 14.0]);
         let out = blend(
@@ -225,6 +251,7 @@ mod tests {
     /// 12 down and 6 back: 2 into the plate, so 1 wide there.
     #[test]
     fn a_chamfer_of_two_distances_runs_on_as_far() {
+        let _on = chamfers_run_on(true);
         let body = part();
         let edge = edge_at(&body, [15.0, 0.0, 14.0]);
         let second = ChamferSecond::Distance(12.0);
@@ -235,6 +262,7 @@ mod tests {
     /// A post on the plate past the block is not the plate: the chamfer would cut into it.
     #[test]
     fn a_chamfer_ends_where_the_part_rises_again() {
+        let _on = chamfers_run_on(true);
         let post = make_box([35.0, 0.0, 4.0], [5.0, 20.0, 10.0]).unwrap();
         let body = boolean(part(), post, BooleanOp::Union).unwrap().unwrap();
         let edge = edge_at(&body, [15.0, 0.0, 14.0]);
@@ -250,12 +278,45 @@ mod tests {
         close(&body, PART + 1000.0 - 30.0 * 11.0 * 11.0 / 2.0);
     }
 
+    /// A lip set in by 1 from the sides of the block under it: both faces of the block's upright
+    /// edge end at the block's top, and its chamfer with them, though it is deeper than the lip is
+    /// set in.
+    #[test]
+    fn a_chamfer_under_a_lip_ends_with_its_faces() {
+        let _on = chamfers_run_on(true);
+        let block = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+        let lip = make_box([1.0, 1.0, 10.0], [18.0, 18.0, 3.0]).unwrap();
+        let body = boolean(block, lip, BooleanOp::Union).unwrap().unwrap();
+        let edge = edge_at(&body, [0.0, 0.0, 5.0]);
+        blend(&body, Blend::Chamfer, &[edge], &[5.0], &[], Corners::Filled).unwrap();
+        close(&body, 4000.0 + 972.0 - 10.0 * 25.0 / 2.0);
+    }
+
     /// A chamfer that stays above the plate ends on the block's own end face.
     #[test]
     fn a_chamfer_above_the_plate_is_as_it_was() {
+        let _on = chamfers_run_on(true);
         let body = part();
         let edge = edge_at(&body, [15.0, 0.0, 14.0]);
         blend(&body, Blend::Chamfer, &[edge], &[6.0], &[], Corners::Filled).unwrap();
         close(&body, PART - 30.0 * 18.0);
+    }
+
+    /// Not asked for, it ends on the block's end face carried down into the plate.
+    #[test]
+    fn a_chamfer_ends_at_the_step_unless_asked_to_run_on() {
+        let body = part();
+        let edge = edge_at(&body, [15.0, 0.0, 14.0]);
+        drop(chamfers_run_on(true));
+        blend(
+            &body,
+            Blend::Chamfer,
+            &[edge],
+            &[11.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        close(&body, PART - 30.0 * 11.0 * 11.0 / 2.0);
     }
 }

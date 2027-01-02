@@ -11,7 +11,9 @@
 //! out what the cutter takes past the wall, the chamfer's section along the edge's line.
 //! An application takes the part's material within that, and cuts it off where it is the wider
 //! part under the step and no more ([`RunOn::only_narrows`]): where the part rises past the
-//! wall, towards the edge's line, the chamfer would run into something else standing there.
+//! wall, towards the edge's line, the chamfer would run into something else standing there. One of
+//! the edge's own faces must go on there with the chamfer's long edge on it: where both end at
+//! the wall, as under a lip set in from the sides, the chamfer ends with them.
 
 use crate::blend::carried_face::plane_normal;
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -62,6 +64,8 @@ pub struct RunOn {
     pub face: FaceId,
     /// Out of the chamfer's face, towards the edge's line.
     normal: Vec3,
+    /// Where the chamfer's long edges meet the wall.
+    feet: [Point3; 2],
     /// A point of the wall.
     wall: Point3,
     /// The wall's normal, away from the chamfer.
@@ -199,10 +203,12 @@ pub fn run_on(k: &Kernel, b: &mut Brep, at: &OpenEnd) -> Result<Option<RunOn>> {
         at.end + at.into[1] * feet[1],
     ];
     let crosses = wall_normal.dot(at.out);
-    let first = lines
-        .iter()
-        .map(|&p| (at.end - p).dot(wall_normal) / crosses)
-        .fold(f64::INFINITY, f64::min);
+    let to_wall = lines.map(|p| (at.end - p).dot(wall_normal) / crosses);
+    let first = to_wall.into_iter().fold(f64::INFINITY, f64::min);
+    let feet_at = [
+        lines[1] + at.out * to_wall[1],
+        lines[2] + at.out * to_wall[2],
+    ];
     let past = PAST * feet[0].max(feet[1]);
     let from = at.out * (first - past);
     Ok(Some(RunOn {
@@ -211,6 +217,7 @@ pub fn run_on(k: &Kernel, b: &mut Brep, at: &OpenEnd) -> Result<Option<RunOn>> {
         length: past - first + size + past,
         face,
         normal,
+        feet: feet_at,
         wall: at.end,
         wall_normal,
         depth: (at.end - lines[1]).dot(normal),
@@ -242,14 +249,16 @@ impl RunOn {
         Ok(true)
     }
 
-    /// Whether `piece`, the part's material within the sweep, starts at the wall, stays clear of
-    /// the edge's line there, and nowhere past the wall comes nearer to that line.
+    /// Whether `piece`, the part's material within the sweep, starts at the wall with one of the
+    /// chamfer's long edges, stays clear of the edge's line there, and nowhere past the wall comes
+    /// nearer to that line.
     ///
     /// # Errors
     /// The kernel's, reading the piece.
     pub fn only_narrows(&self, k: &Kernel, piece: &Brep) -> Result<bool> {
         let mut at_wall = 0.0_f64;
         let mut anywhere = 0.0_f64;
+        let mut goes_on = false;
         for &e in piece.edge_list() {
             for j in 0..=READ_ALONG {
                 let p = edge_point(k, piece, e, f64::from(j) / f64::from(READ_ALONG))?;
@@ -257,6 +266,7 @@ impl RunOn {
                 if past < -self.zone {
                     return Ok(false);
                 }
+                goes_on |= self.feet.iter().any(|&f| (p - f).length() <= self.zone);
                 let height = (p - self.section[1]).dot(self.normal);
                 anywhere = anywhere.max(height);
                 if past <= self.zone {
@@ -264,7 +274,8 @@ impl RunOn {
                 }
             }
         }
-        Ok(at_wall > self.zone
+        Ok(goes_on
+            && at_wall > self.zone
             && anywhere <= at_wall + self.zone
             && at_wall < self.depth - self.zone)
     }

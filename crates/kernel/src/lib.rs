@@ -392,6 +392,30 @@ pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
     }
 }
 
+/// What [`chamfers_run_on_scope`] holds, until it is dropped.
+#[cfg(feature = "solidcore")]
+pub type ChamfersRunOnScope = solidcraft_kernel_solidcore::ChamfersRunOnScope;
+/// What [`chamfers_run_on_scope`] holds (the stub build makes no chamfer).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct ChamfersRunOnScope;
+
+/// Every chamfer this thread makes until the returned scope is dropped runs on past the ends of
+/// its edges, out of the wider part under a step, where `run_on`. With none held, or `false`, it
+/// ends on the step's end face carried down into that part.
+#[must_use = "the setting holds only while the scope is kept"]
+pub fn chamfers_run_on_scope(run_on: bool) -> ChamfersRunOnScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::chamfers_run_on_scope(run_on)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = run_on;
+        ChamfersRunOnScope
+    }
+}
+
 /// What [`no_other_run_ons`] holds, until it is dropped.
 #[cfg(feature = "solidcore")]
 pub type NoOtherRunOnsScope = solidcraft_kernel_solidcore::NoOtherRunOnsScope;

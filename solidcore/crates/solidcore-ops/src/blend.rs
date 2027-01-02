@@ -7003,6 +7003,8 @@ impl Drop for ChamfersAsBeforeScope {
     }
 }
 
+pub use chamfer_run_on::{chamfers_run_on, ChamfersRunOnScope};
+
 /// Every chamfer this thread makes until the returned scope is dropped is made as chamfers saved
 /// before their sizes were measured exactly were built, where `as_before`
 /// (`FilletSession::set_chamfers_as_before`): a knife edge (two faces tangent along it, folded

@@ -2011,6 +2011,12 @@ pub enum FeatureKind {
         /// as `roll_past` and rebuilds as it was (`format/pending/chamfer-overflow.rs`).
         #[serde(default = "FilletOverflow::chamfer_missing", skip_serializing_if = "FilletOverflow::is_roll_past")]
         overflow: FilletOverflow,
+        /// Carry the chamfer on past an end of a straight edge, out of the wider part under the
+        /// step the edge ends on, instead of ending it there on the step's end face carried down.
+        /// A chamfer saved without it, as every chamfer before the option, ends there
+        /// (`format/pending/chamfer-run-on.rs`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        run_on: bool,
     },
     /// Chamfered vertices (#24590): each picked corner where three straight edges meet is cut
     /// off by the plane through the points `distance` along its edges from the vertex, leaving

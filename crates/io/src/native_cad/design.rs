@@ -1009,6 +1009,7 @@ impl Builder {
                     measure: solidcraft_doc::ChamferMeasure::NEW,
                     corner: solidcraft_doc::ChamferCorner::Mitre,
                     overflow: solidcraft_doc::FilletOverflow::NEW_CHAMFER,
+                    run_on: false,
                 }
             };
             let label = if groups.len() > 1 { format!("{name} {}", i + 1) } else { name.to_string() };

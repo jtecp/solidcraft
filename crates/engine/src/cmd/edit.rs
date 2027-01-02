@@ -4226,11 +4226,12 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     corner: solidcraft_doc::ChamferCorner::Mitre,
                     // As a new chamfer: past the far edge, which is also what `roll_past` asks.
                     overflow: FilletOverflow::NEW_CHAMFER,
+                    run_on: false,
                 },
                 warnings,
             ))
         }
-        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner, overflow: _ } => {
+        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner, overflow: _, run_on } => {
             let to = target.unwrap_or(BlendTarget::Fillet);
             if to == BlendTarget::Chamfer {
                 return Err("feature is already a chamfer".into());
@@ -4241,6 +4242,9 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
             let mut warnings = Vec::new();
             if *corner == solidcraft_doc::ChamferCorner::Chamfer {
                 warnings.push("dropped chamfer corner setting (`chamfer`), which fillet does not support".into());
+            }
+            if *run_on {
+                warnings.push("dropped chamfer setting `run_on`, which fillet does not support".into());
             }
             let style = match distance2 {
                 Some(d2) => FilletStyle::TwoDistance { distance2: d2.clone(), flip: *flip },

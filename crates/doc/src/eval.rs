@@ -24119,6 +24119,11 @@ fn blend_raw(
         FeatureKind::Chamfer { corner, .. } => Some(kernel::chamfer_corner_scope(corner.kernel())),
         _ => None,
     };
+    // Whether it runs on past its edges' ends, for the same reason.
+    let _run_on_scope = match &f.kind {
+        FeatureKind::Chamfer { run_on, .. } => Some(kernel::chamfers_run_on_scope(*run_on)),
+        _ => None,
+    };
     // And what it does at the far edge of a face it is bigger than (#36390), for the same reason.
     let overflow_scope = match &f.kind {
         FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
@@ -44372,6 +44377,11 @@ fn eval_feature_on_any(
         FeatureKind::Chamfer { measure, .. } => Some(kernel::chamfers_as_before_scope(measure.as_before())),
         _ => None,
     };
+    // Whether a Chamfer runs on past its edges' ends; no other feature's chamfers do.
+    let _run_on_scope = match &f.kind {
+        FeatureKind::Chamfer { run_on, .. } => Some(kernel::chamfers_run_on_scope(*run_on)),
+        _ => None,
+    };
     // How a Chamfer's equal chamfers close a corner where every edge is chamfered (#14244); every
     // other feature's chamfers, and a Chamfer saved without the choice, are mitred.
     let _corner_scope = match &f.kind {
@@ -51421,6 +51431,7 @@ mod chain_tests {
                 measure: crate::ChamferMeasure::NEW,
                 corner: crate::ChamferCorner::Mitre,
                 overflow: crate::FilletOverflow::NEW_CHAMFER,
+                run_on: false,
             };
             let last = doc.add_feature(chamfer, None).unwrap();
             let mut m = Model::new();
@@ -51466,6 +51477,7 @@ mod chain_tests {
             measure: crate::ChamferMeasure::NEW,
             corner: crate::ChamferCorner::Mitre,
             overflow: crate::FilletOverflow::NEW_CHAMFER,
+            run_on: false,
         };
         let last = doc.add_feature(chamfer, None).unwrap();
         let saved = EdgeRef { dir: Vec3::X, min: Vec3::ZERO, max: Vec3::new(40.0, 40.0, 10.0) };
@@ -51542,6 +51554,7 @@ mod chain_tests {
             measure: crate::ChamferMeasure::NEW,
             corner: crate::ChamferCorner::Mitre,
             overflow: crate::FilletOverflow::NEW_CHAMFER,
+            run_on: false,
         };
         let warning = build(socket, bevel).0.unwrap_or_default();
         assert!(warning.starts_with("2 edges that the picked edge runs on into smoothly are still sharp"), "{warning}");
