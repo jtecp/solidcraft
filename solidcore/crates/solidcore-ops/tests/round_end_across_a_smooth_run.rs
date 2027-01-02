@@ -284,3 +284,94 @@ fn a_rounded_top_moved_down_into_a_bore_keeps_its_round() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// A wall beside a slanted under side, as far as the flat end y = `front`: material at x <= 0
+/// under a roof falling away at 68.2 degrees from the wall's top, the edge between the two
+/// rounded [`NARROW`], over the plane `z = y tan 43° + lean x - gap`. The wall meets the end in a
+/// side `gap` high, below the narrow round.
+const NARROW: f64 = 0.9;
+/// The roof's outward normal, in (x, z): the narrow round's turn.
+const ROOF: f64 = 68.2;
+/// How steeply the under side rises towards the end.
+const RISE: f64 = 43.0;
+
+fn slanted(front: f64, gap: f64, lean: f64) -> Body {
+    common::all_fixes();
+    let turn = ROOF.to_radians();
+    let (s, c) = det::sin_cos(turn);
+    let crest = NARROW * (turn / 2.0).tan();
+    let b = make_box([-12.0, -20.0, -25.0], [12.0, 20.0 + front, 50.0]).unwrap();
+    let roof = block_past(Vec3::new(c, 0.0, s), Vec3::new(0.0, 0.0, crest));
+    let b = boolean(b, roof, BooleanOp::Subtract).unwrap().unwrap();
+    let e = edge_at(&b, [0.0, front / 2.0 - 10.0, crest]);
+    blend(&b, Blend::Round, &[e], &[NARROW], &[], Corners::Filled).unwrap();
+    let out = Vec3::new(lean, RISE.to_radians().tan(), -1.0)
+        .unitize()
+        .unwrap();
+    let under = block_past(out, Vec3::new(0.0, 0.0, -gap));
+    boolean(b, under, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The height of the slanted under side over (x, y).
+fn under(x: f64, y: f64, gap: f64, lean: f64) -> f64 {
+    y * RISE.to_radians().tan() + lean * x - gap
+}
+
+/// The volume of [`slanted`] with its front at y = 0 and the edge under its wall rounded `r`: a
+/// flat end only cuts a round off, so it is the part 6 longer, rounded along the wall, the
+/// narrow round and the roof, and cut at y = 0.
+fn cut_from_the_longer(r: f64, gap: f64, lean: f64) -> f64 {
+    let b = slanted(6.0, gap, lean);
+    let steep = RISE.to_radians().tan();
+    let (s, c) = det::sin_cos(ROOF.to_radians());
+    // the under side meets the narrow round's middle, and the roof at x = -2
+    let half = det::sin_cos(ROOF.to_radians() / 2.0);
+    let (x1, z1) = (NARROW * (half.1 - 1.0), NARROW * half.0);
+    let (x2, z2) = (-2.0, NARROW * (ROOF.to_radians() / 2.0).tan() + 2.0 * c / s);
+    let y = |x: f64, z: f64| (z + gap - lean * x) / steep;
+    let at = [
+        [0.0, -10.0, under(0.0, -10.0, gap, lean)],
+        [x1, y(x1, z1), z1],
+        [x2, y(x2, z2), z2],
+    ];
+    let edges = at.map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &edges, &[r; 3], &[], Corners::Filled).unwrap();
+    let past = make_box([-40.0, 0.0, -40.0], [80.0, 20.0, 80.0]).unwrap();
+    volume(&boolean(b, past, BooleanOp::Subtract).unwrap().unwrap())
+}
+
+/// The ball runs off the wall across the narrow round just before the flat end. Its contact with
+/// the slanted side stands nearer that end than the one with the wall, so the section where it
+/// crosses the smooth edges onto the round, and onto the roof beyond, crosses the end: a radius
+/// of 0.3 stays on the round and built, 0.38 to 0.58 reach the roof and were refused as running
+/// off the wall's face.
+#[test]
+fn a_round_running_off_its_wall_at_a_flat_end_is_the_longer_part_s_cut_there() {
+    for (r, gap, lean) in [
+        (0.3, 0.022, 0.0),
+        (0.38, 0.022, 0.0),
+        (0.5, 0.022, 0.0),
+        (0.58, 0.022, 0.0),
+        (0.5, 0.022, 0.257),
+        (0.7, 0.022, 0.257),
+        (0.3, 0.022, -0.257),
+        (0.5, 0.4, 0.0),
+    ] {
+        let b = slanted(0.0, gap, lean);
+        let before = volume(&b);
+        let e = edge_at(&b, [0.0, -10.0, under(0.0, -10.0, gap, lean)]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}, gap {gap}, lean {lean}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "r {r}, gap {gap}, lean {lean}: {report:?}"
+        );
+        let (got, want) = (volume(&b), cut_from_the_longer(r, gap, lean));
+        assert!(
+            (got - want).abs() < 1e-4 * (before - want),
+            "r {r}, gap {gap}, lean {lean}: {got}, not {want} (took {})",
+            before - want
+        );
+    }
+}

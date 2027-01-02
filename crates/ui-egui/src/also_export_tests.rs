@@ -206,3 +206,26 @@ fn design_properties_sets_the_designs_choice() {
     h.step(&json!({"widget": "OK"})).unwrap();
     assert_eq!(h.app.session.doc.metadata.get("also_export"), None);
 }
+
+/// The window's Save raises the design's save counter before it writes the changes, so the file has
+/// the new number; a design without changes keeps its number, and so does one without a counter.
+#[test]
+fn a_save_of_changes_raises_the_save_counter_in_the_file() {
+    let mut h = harness();
+    h.app.run("parameters.add", json!({"name": "Version", "unit": "", "expression": "65"})).unwrap();
+    let design = save_as(&mut h, "Cap.sc");
+    let save = |h: &mut Harness| {
+        crate::toolbar::save(&mut h.app);
+        crate::save_job::tick(&mut h.app, true);
+        assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+        let read = solidcraft_engine::io::read_design(&std::fs::read(&design).unwrap()).unwrap();
+        read.params.iter().find(|p| p.name == "Version").unwrap().expr.clone()
+    };
+    h.app.run("solid.sphere", json!({"diameter": 5})).unwrap();
+    assert_eq!(save(&mut h), "65", "no counter chosen");
+    h.app.run("document.metadata.set", json!({"key": "save_counter", "value": "Version"})).unwrap();
+    assert_eq!(save(&mut h), "66");
+    assert_eq!(save(&mut h), "66", "nothing changed since");
+    h.app.run("solid.sphere", json!({"diameter": 6})).unwrap();
+    assert_eq!(save(&mut h), "67");
+}

@@ -1,0 +1,1 @@
+blend: a chamfer along the straight edge between a flat and a cylinder, or two cylinders, is a plane by its definition, no longer a spline surface

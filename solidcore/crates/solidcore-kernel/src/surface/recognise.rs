@@ -596,12 +596,11 @@ impl Samples {
         if let Some(a) = self.sphere()?.and_then(fits) {
             return Ok(Some(a));
         }
-        let Some((origin, axis)) = self.axis()? else {
-            return Ok(None);
-        };
-        for candidate in self.revolved(origin, axis)? {
-            if let Some(a) = fits(candidate) {
-                return Ok(Some(a));
+        for (origin, axis) in self.axes()?.into_iter().flatten() {
+            for candidate in self.revolved(origin, axis)? {
+                if let Some(a) = fits(candidate) {
+                    return Ok(Some(a));
+                }
             }
         }
         Ok(None)
@@ -643,9 +642,21 @@ impl Samples {
         Ok((radius.is_finite() && radius > 0.0).then_some(Implicit::Sphere { centre, radius }))
     }
 
-    /// The axis every normal line meets, least squares (the eigenvector of the normals' line
-    /// complex of least eigenvalue): a point of it and its unit direction.
+    /// The axis every normal line meets best ([`Self::axes`]'s first).
     fn axis(&self) -> Result<Option<(Vec3, Vec3)>> {
+        let [least, _] = self.axes()?;
+        Ok(least)
+    }
+
+    /// The two lines that every normal line comes nearest to meeting, least squares (the
+    /// eigenvectors of the normals' line complex of the two least eigenvalues, the least first):
+    /// a point of each and its unit direction, `None` for one that is no line but a direction.
+    ///
+    /// The second is a cylinder's: its normals also all lie square to its axis, so the complex of
+    /// the axis's bare direction holds them as exactly as the axis's own. Of two eigenvalues 0 to
+    /// rounding either may be the lesser, and with the axis along a coordinate axis the bare
+    /// direction is a unit vector the elimination returns as it is, with no line in it.
+    fn axes(&self) -> Result<[Option<(Vec3, Vec3)>; 2]> {
         let mut m = [0.0_f64; 36];
         for &(p, n) in &self.normals {
             let q = (p - self.centroid) * (1.0 / self.size);
@@ -660,18 +671,21 @@ impl Samples {
             }
         }
         let Ok(eig) = Matrix::from_row_major(6, 6, m.to_vec())?.eigen_system_jacobi() else {
-            return Ok(None);
+            return Ok([None; 2]);
         };
         // the eigenvalues ascend: column 0 is the least's
-        let v = |r| eig.vectors.at(r, 0);
-        let a = Vec3::new(v(0)?, v(1)?, v(2)?);
-        let b = Vec3::new(v(3)?, v(4)?, v(5)?);
-        let Some((len, axis)) = a.length_and_unit() else {
-            return Ok(None);
+        let line = |column| -> Result<Option<(Vec3, Vec3)>> {
+            let v = |r| eig.vectors.at(r, column);
+            let a = Vec3::new(v(0)?, v(1)?, v(2)?);
+            let b = Vec3::new(v(3)?, v(4)?, v(5)?);
+            let Some((len, axis)) = a.length_and_unit() else {
+                return Ok(None);
+            };
+            // the axis's point nearest the centroid, `a x b / |a|^2`, back in place
+            let near = axis.cross(b * (1.0 / len));
+            Ok(Some((self.centroid + near * self.size, axis)))
         };
-        // the axis's point nearest the centroid, `a x b / |a|^2`, back in place
-        let near = axis.cross(b * (1.0 / len));
-        Ok(Some((self.centroid + near * self.size, axis)))
+        Ok([line(0)?, line(1)?])
     }
 
     /// The cylinder, cone and torus about the axis through `origin` along the unit `axis`
@@ -731,16 +745,34 @@ impl Samples {
 
     /// The circle that fits the samples' meridian points about the axis through `origin` along the
     /// unit `axis` best, as a torus: `major` negative where its centre is past the axis.
+    ///
+    /// The points are taken from their mean point. Taken from the axis, the constant `c` is the
+    /// circle's radius squared less its centre's distance squared, and for a nearly straight arc both
+    /// are far larger than the part: their rounding left the circle off its own points by up to some
+    /// 1e-9 of the size, and farther off the arc carried on past them (#41154). The mean point lies
+    /// within the arc's sagitta of the circle, so from it `c` is small (twice the radius times that
+    /// distance), and the circle holds the points to their own rounding.
     fn revolved_circle(&self, origin: Vec3, axis: Vec3) -> Result<Option<Implicit>> {
         let s = 1.0 / self.size;
-        // the meridian circle (h - h0)^2 + (rho - R)^2 = r^2, linear as
+        let meridian: Vec<(f64, f64)> = self
+            .points
+            .iter()
+            .map(|p| {
+                let d = *p - origin;
+                let h = d.dot(axis);
+                (h, (d - axis * h).length())
+            })
+            .collect();
+        let (h_mean, rho_mean) = (
+            mean(meridian.iter().map(|m| m.0)),
+            mean(meridian.iter().map(|m| m.1)),
+        );
+        // the meridian circle (h - h0)^2 + (rho - R)^2 = r^2, about the mean, linear as
         // h^2 + rho^2 = 2 h0 h + 2 R rho + c
         let mut m = [0.0_f64; 9];
         let mut rhs = [0.0_f64; 3];
-        for p in &self.points {
-            let d = *p - origin;
-            let h = d.dot(axis);
-            let (h, rho) = (h * s, (d - axis * h).length() * s);
+        for &(h, rho) in &meridian {
+            let (h, rho) = ((h - h_mean) * s, (rho - rho_mean) * s);
             let row = [2.0 * h, 2.0 * rho, 1.0];
             for r in 0..3 {
                 for c in 0..3 {
@@ -759,9 +791,9 @@ impl Samples {
         let (h0, major, c) = (at(&x, 0), at(&x, 1), at(&x, 2));
         let minor = (c + h0 * h0 + major * major).sqrt();
         Ok((minor.is_finite() && minor > 0.0).then(|| Implicit::Torus {
-            centre: origin + axis * (h0 * self.size),
+            centre: origin + axis * (h0 * self.size + h_mean),
             axis,
-            major: major * self.size,
+            major: major * self.size + rho_mean,
             minor: minor * self.size,
         }))
     }

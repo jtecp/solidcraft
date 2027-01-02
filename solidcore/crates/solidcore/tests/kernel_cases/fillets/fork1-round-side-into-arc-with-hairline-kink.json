@@ -1,0 +1,93 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b2": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [
+    "b2"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b3"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b4"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 15
+      },
+      {
+       "at": [],
+       "index": 13
+      },
+      {
+       "at": [],
+       "index": 17
+      },
+      {
+       "at": [],
+       "index": 7
+      },
+      {
+       "at": [],
+       "index": 9
+      }
+     ]
+    },
+    "kind": "round",
+    "sizes": [
+     0.45,
+     0.45,
+     0.45,
+     0.45,
+     0.45
+    ],
+    "turn": "mitre_first"
+   }
+  }
+ ],
+ "case": "fork1-round-side-into-arc-with-hairline-kink",
+ "expected": {
+  "body_count": 1,
+  "method": "Seen from the rounded face, with a = 0.9 and k = 4.7e-5 and heights from the side's foot, the outline is the arc of radius a about (1.1, 0) from -70 degrees to level, the side x = 2 from 0 to 5.6, the arc of radius a about (2 - a cos k, 5.6 + a sin k) from the angle -k to 70 degrees, and the tangents from the arcs' free ends to x = 0. By Green's theorem its area is 15.031978150, times the thickness 3: V0 = 45.095934450. At the depth q under the face the round insets the outline by s = r - sqrt(r^2 - (r - q)^2). That takes s per length of the five rounded edges, L = 10.795494680, less s^2/2 per radian of arc and s^2 cot(70 degrees)/2 at each tangent's end on x = 0, and more s^2 tan(k/2) at the kink. Over q from 0 to r = 0.45, s and s^2 integrate to r^2 (1 - pi/4) and r^3 (5/3 - pi/2), so the round takes 0.455285455.",
+  "source": "analytic",
+  "tolerance": {
+   "abs_mm": 1e-06
+  },
+  "volume_mm3": 44.64064899465
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "records": "fork1-round-side-into-arc-with-hairline-kink.bodies.json.gz",
+ "result": [
+  {
+   "body": "part",
+   "made": "b4"
+  }
+ ],
+ "sources": [
+  "jtecp/solidcraft#1"
+ ],
+ "ungraded": [],
+ "what": "an R0.45 round along one face's edge of a 3 mm plate whose long side runs out of one rounded corner smoothly and into the next with a kink of 4.7e-5 rad, as a sketch leaves where an arc is drawn without a tangent constraint. The rounds of the side and of that arc touch beside the kink rather than cross, so a section of their mitre between its ends can have no crossing point; whether one has, the plate's last digits decide. It was refused: the edges of the corner could not be computed.",
+ "why_not": []
+}

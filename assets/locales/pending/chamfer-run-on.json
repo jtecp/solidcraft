@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.chamfer_run_on": "Run on past the end",
+    "ui.chamfer_run_on_tip": "Off: where the edge ends on a step, the chamfer ends there, also in the wider part under the step.\nOn: the chamfer runs on through that part until it leaves it. For straight edges between flat faces."
+  },
+  "ar": {
+    "ui.chamfer_run_on": "الاستمرار بعد النهاية",
+    "ui.chamfer_run_on_tip": "إيقاف: عندما تنتهي الحافة عند درجة، ينتهي الشطف هناك، حتى في الجزء الأعرض تحت الدرجة.\nتشغيل: يستمر الشطف عبر ذلك الجزء حتى يخرج منه. للحواف المستقيمة بين الأوجه المستوية."
+  },
+  "de": {
+    "ui.chamfer_run_on": "Über das Ende hinaus",
+    "ui.chamfer_run_on_tip": "Aus: Endet die Kante an einer Stufe, endet die Fase dort, auch im breiteren Teil unter der Stufe.\nEin: Die Fase läuft durch diesen Teil weiter, bis sie ihn verlässt. Für gerade Kanten zwischen ebenen Flächen."
+  },
+  "he": {
+    "ui.chamfer_run_on": "המשך מעבר לקצה",
+    "ui.chamfer_run_on_tip": "כבוי: כשהמקצוע נגמר במדרגה, הפאזה נגמרת שם, גם בחלק הרחב שמתחת למדרגה.\nפועל: הפאזה ממשיכה דרך אותו חלק עד שהיא יוצאת ממנו. למקצועות ישרים בין פאות מישוריות."
+  },
+  "ja": {
+    "ui.chamfer_run_on": "端の先まで延長",
+    "ui.chamfer_run_on_tip": "オフ：エッジが段差で終わる場合、段差の下の幅の広い部分でも面取りはそこで終わります。\nオン：面取りはその部分を抜けるまで続きます。平らな面の間の直線エッジが対象です。"
+  },
+  "ko": {
+    "ui.chamfer_run_on": "끝을 지나 계속",
+    "ui.chamfer_run_on_tip": "끄기: 모서리가 단에서 끝나면 단 아래의 더 넓은 부분에서도 모따기가 그곳에서 끝납니다.\n켜기: 모따기가 그 부분을 벗어날 때까지 이어집니다. 평평한 면 사이의 직선 모서리에 적용됩니다."
+  },
+  "vi": {
+    "ui.chamfer_run_on": "Chạy tiếp qua đầu cạnh",
+    "ui.chamfer_run_on_tip": "Tắt: khi cạnh kết thúc ở một bậc, vát mép dừng ở đó, kể cả trong phần rộng hơn bên dưới bậc.\nBật: vát mép chạy tiếp qua phần đó cho đến khi ra khỏi nó. Dùng cho cạnh thẳng giữa các mặt phẳng."
+  },
+  "zh": {
+    "ui.chamfer_run_on": "越过末端继续",
+    "ui.chamfer_run_on_tip": "关：边在台阶处结束时，倒角也在该处结束，台阶下方较宽的部分也是如此。\n开：倒角继续穿过该部分，直到离开它。适用于平面之间的直边。"
+  }
+}

@@ -20,9 +20,9 @@
 //! proof pairs the net's spans with its centre line's through a map ([`LeaderMap`]) that
 //! the net's reversals, reparametrisations and swaps carry; a piece or a trim keeps it.
 //!
-//! A chamfer between planes (#2486) is the same: the chord between the feet of a line spine
-//! is the plane through them ([`ExactClass::Chord`]), kept as a `Plane` with the chamfer's
-//! sizes beside it, its section the chord (order 0). A chamfer round a circle (#17875) is
+//! A chamfer between planes (#2486), or beside a cylinder along the edge, is the same: the
+//! chord between the feet of a line spine is the plane through them ([`ExactClass::Chord`]),
+//! kept as a `Plane` with the chamfer's sizes beside it, its section the chord (order 0). A chamfer round a circle (#17875) is
 //! the chord too: the line between the feet turned about the faces' common axis, a cone
 //! (to its apex, where a face's offset collapses onto the axis), a cylinder or an annulus,
 //! certified as its own surface a stated distance from the class's
@@ -37,7 +37,7 @@
 
 use crate::blend::fillet_exact::class::{
     arc_section_implicit, circle_as_conic, circle_chord_implicit, class_surface, classify_supports,
-    BlendSpine, ClassInputs, QuadricKind,
+    has_line_chord, BlendSpine, ClassInputs,
 };
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -217,6 +217,33 @@ pub fn circle_round_torus(net: &Surface) -> Result<Option<(Point3, Vec3, f64, f6
     })
 }
 
+/// Not upstream (#43909): where the line through `origin` along unit `direction` crosses the torus
+/// `net` is when it is a round of the circle class ([`circle_round_torus`]), as distances along
+/// it, nearest first, on the whole torus whatever part of it `net` holds: none when it passes
+/// farther than `reach` from the torus. `None` (decide by a solve) for any other surface, and for
+/// a line that comes within about `reach` of touching the torus without crossing it clearly.
+///
+/// # Errors
+///
+/// Those of [`circle_round_torus`].
+pub fn circle_round_crossings(
+    net: &Surface,
+    origin: Point3,
+    direction: Vec3,
+    reach: f64,
+) -> Result<Option<Vec<f64>>> {
+    Ok(
+        circle_round_torus(net)?.and_then(|(centre, axis, major, minor)| {
+            crate::surface::torus::torus_line_crossings(
+                (centre, axis),
+                (major, minor),
+                (origin, direction),
+                reach,
+            )
+        }),
+    )
+}
+
 /// Not upstream (#10876): the torus a surface of revolution of a circular arc (or a torus) is,
 /// read off its generating arc's control polygon as the circle class's own check reads it,
 /// as its centre, unit axis, and major and minor radii; `None` for any other surface. A
@@ -341,9 +368,10 @@ pub enum ExactClass {
     Circle,
     /// One point: a piece of the ball.
     Point,
-    /// A chamfer (order 0): between planes (#2486) the chord between the feet of the line
-    /// its offsets meet in, the plane through them; round a circle (#17875) the chord
-    /// between the feet of the circle its offsets meet in, turned about the faces' axis.
+    /// A chamfer (order 0): between planes (#2486), or beside a cylinder along the edge, the
+    /// chord between the feet of the line its offsets meet in, the plane through them; round a
+    /// circle (#17875) the chord between the feet of the circle its offsets meet in, turned
+    /// about the faces' axis.
     Chord,
     /// A plane section of a cylinder or cone: the canal surface on the conic.
     Conic,
@@ -658,14 +686,15 @@ impl ExactRound {
             self.circle_chord_distance(k, net, &blend)?;
             return Ok(0.0);
         }
-        // the chord (#2486): a line spine between planes, of sizes that give its offsets
+        // the chord (#2486): a line spine between planes and cylinders along it, of sizes that
+        // give its offsets
         let (reclassified, surface) = if self.class == ExactClass::Chord {
-            let planes = blend.faces.iter().all(|f| f.kind == QuadricKind::Plane);
+            let swept = has_line_chord(&blend);
             let sized = match self.chamfer {
-                Some(c) if planes => chord_sizes_match(k, [a, b], c, &self.inputs)?,
+                Some(c) if swept => chord_sizes_match(k, [a, b], c, &self.inputs)?,
                 _ => false,
             };
-            let chord = blend.spine == BlendSpine::Line && planes && sized;
+            let chord = swept && sized;
             (
                 chord.then_some(ExactClass::Chord.name()),
                 arc_section_implicit(&blend, self.sagitta).map(ClassSurface::Implicit),

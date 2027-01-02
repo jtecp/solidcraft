@@ -43,7 +43,9 @@ pub static COMMANDS: &[CommandSpec] = &[
              files every save of this design also writes beside it with the same name (Also save as, per design; [] or null: none); \
              part_number_expression takes a text \
              expression the part number follows as parameters change (\"'STRIP-' + number(k, 0)\", or a text parameter's name; \
-             a part_number set as text ends it); another tool's data goes under its reverse-DNS \
+             a part_number set as text ends it); save_counter takes the name of a user parameter holding a whole number, \
+             which the window's Save raises by one before it writes a changed design (file.save and file.save_all do not: change the \
+             parameter first); another tool's data goes under its reverse-DNS \
              key such as com.example.tool (an object; null removes) → metadata, changed: [keys]",
         ),
     CommandSpec::new("document.metadata.remove", "Remove Design Property", crate::checked!("document.metadata.remove", remove))
@@ -156,6 +158,11 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "document.metadata.set";
     let (mut next, mut changed) = setting(cmd, &s.doc.metadata, p)?;
     built_part_number(cmd, &s.doc, Owner::Design, &mut next, &mut changed)?;
+    if let Some(counter) = next.text(metadata::SAVE_COUNTER).filter(|_| changed.iter().any(|k| k == metadata::SAVE_COUNTER))
+        && s.doc.next_save_count(Some(counter)).is_none()
+    {
+        return Err(bad(cmd, format!("`{}` names a user parameter that holds a whole number, such as 65", metadata::SAVE_COUNTER)));
+    }
     // Only a real change touches the design (an undo step, unsaved changes).
     if next != s.doc.metadata {
         s.doc_mut().metadata = next;
@@ -225,6 +232,29 @@ mod tests {
         assert!(!s.is_dirty(), "undone back to the saved design");
         run(&mut s, "edit.redo", json!({}));
         assert_eq!(s.doc.metadata.part_number(), Some("ACME-1042"));
+    }
+
+    /// The save counter names a user parameter that holds a whole number as typed, and follows its
+    /// new name; any other is refused, and leaves the properties as they were.
+    #[test]
+    fn the_save_counter_names_a_whole_number_parameter_and_follows_its_name() {
+        let mut s = Session::default();
+        for (name, unit, expression) in
+            [("Version", "", "65"), ("Width", "mm", "65 mm"), ("Name", "text", "65"), ("Built", "", "Version + 1"), ("Half", "", "0.5")]
+        {
+            run(&mut s, "parameters.add", json!({"name": name, "unit": unit, "expression": expression}));
+        }
+        run(&mut s, "document.metadata.set", json!({"key": "save_counter", "value": "Version"}));
+        assert_eq!(s.doc.next_save_count(None), Some(("Version".into(), 66)));
+        for bad in ["Width", "Name", "Built", "Half", "Missing"] {
+            let e = s.execute("document.metadata.set", &json!({"key": "save_counter", "value": bad})).unwrap_err().to_string();
+            assert!(e.contains("holds a whole number"), "{bad}: {e}");
+        }
+        run(&mut s, "parameters.rename", json!({"name": "Version", "new_name": "Issue"}));
+        assert_eq!(s.doc.metadata.text(metadata::SAVE_COUNTER), Some("Issue"));
+        assert_eq!(s.doc.next_save_count(None), Some(("Issue".into(), 66)));
+        run(&mut s, "document.metadata.set", json!({"key": "save_counter", "value": ""}));
+        assert_eq!(s.doc.next_save_count(None), None);
     }
 
     /// A single-part design has no component to hold a material and a finish: the design carries
@@ -491,10 +521,13 @@ mod tests {
         for k in keys {
             assert_eq!(properties[k], format!("{k} text"), "{k}");
         }
-        // The design also takes material and finish now (#20114): they read as absent until set, so the
-        // seven keys it took before are all that hold text, and each still reads back.
-        assert_eq!(properties.as_object().map(Map::len), Some(keys.len() + 2), "{properties}");
-        assert_eq!((&properties["material"], &properties["finish"]), (&Value::Null, &Value::Null));
+        // The design also takes material and finish now (#20114), and the parameter that counts its
+        // saves: they read as absent until set, so the seven keys it took before are all that hold
+        // text, and each still reads back.
+        assert_eq!(properties.as_object().map(Map::len), Some(keys.len() + 3), "{properties}");
+        for k in ["material", "finish", "save_counter"] {
+            assert_eq!(properties[k], Value::Null, "{k}");
+        }
         let refused = s.execute("document.metadata.set", &json!({"key": "colour", "value": "red"})).unwrap_err().to_string();
         assert!(refused.contains("`colour` is not a design property: SolidCraft's are project, part_number,"), "{refused}");
     }

@@ -18,8 +18,8 @@ use solidcore::nurbs::math::CPoint;
 use solidcore::nurbs::srf_basic::Direction;
 use solidcore::nurbs::srf_tool::p2::elevate_degree;
 use solidcore::surface::implicit::Implicit;
-use solidcore::surface::recognise::{analytic_of_form, torus_of, RecognisedTorus};
-use solidcore::surface::surface::Surface;
+use solidcore::surface::recognise::{analytic_of_form, revolved_arc_of, torus_of, RecognisedTorus};
+use solidcore::surface::surface::{Surface, SurfaceKind};
 
 /// A frame tilted off every world axis: its axis along (1, 2, 3), its x square to it.
 fn tilted() -> (Vec3, Vec3, Vec3) {
@@ -122,6 +122,65 @@ fn a_cylinder_form_is_its_cylinder_far_from_the_origin() {
         };
         assert!(tan_angle == 0.0 && close(radius, 5.0, 10.0) && axis_along(axis));
         assert!(off_axis(o, origin) <= 1e-9 * (1.0 + origin.length()));
+    }
+}
+
+/// A drawn quarter circle extruded along a coordinate axis: the normals have no component along
+/// it at all, so the axis's bare direction is an exact null vector of their line complex, beside
+/// the axis itself.
+#[test]
+fn a_cylinder_form_along_a_coordinate_axis_is_its_cylinder() {
+    let k = Kernel::default();
+    let turned = |[x, y, z]: [f64; 3], by: usize| match by {
+        0 => [x, y, z],
+        1 => [z, x, y],
+        _ => [y, z, x],
+    };
+    // the axis along z, and turned on to x and y; either way round
+    for by in 0..3 {
+        for flip in [1.0, -1.0] {
+            let rows = [(40.0, 25.25, 1.0), (40.0, 30.0, W), (35.25, 30.0, 1.0)]
+                .iter()
+                .map(|&(a, b, w)| {
+                    [0.0, 40.0]
+                        .iter()
+                        .map(|&h| {
+                            let [x, y, z] = turned([a * flip, b, h], by);
+                            CPoint::new(x * w, y * w, z * w, w)
+                        })
+                        .collect()
+                })
+                .collect();
+            let nurb = solidcore::nurbs::srf_basic::Surface::new(
+                rows,
+                2,
+                1,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 40.0, 40.0],
+            )
+            .unwrap();
+            let form = BSplineSurface::from_nurb(nurb, true);
+            let r = analytic_of_form(&k, &form, 0.0).unwrap();
+            let Some((
+                true,
+                Implicit::Cone {
+                    origin,
+                    axis,
+                    radius,
+                    tan_angle,
+                },
+            )) = r.map(|r| (r.exact, r.implicit))
+            else {
+                panic!("turned {by}, {flip}: not a cylinder: {r:?}");
+            };
+            let [x, y, z] = turned([0.0, 0.0, 1.0], by);
+            let along = Vec3::new(x, y, z);
+            assert!(tan_angle == 0.0 && close(radius, 4.75, 10.0));
+            assert!(axis.cross(along).length() <= 1e-12, "{axis:?}");
+            let [x, y, z] = turned([35.25 * flip, 25.25, 0.0], by);
+            let off = (origin - Vec3::new(x, y, z)).cross(along).length();
+            assert!(off <= 1e-12 * 40.0, "{off}");
+        }
     }
 }
 
@@ -460,6 +519,64 @@ fn a_form_near_a_torus_is_one_only_within_the_zone_tolerance() {
     let domain = form.natural_uv_domain();
     let far = found_over(&k, form, &domain);
     assert!(far.is_none(), "moved 1e-2: {far:?}");
+}
+
+#[test]
+fn a_nearly_straight_arc_is_read_where_it_carries_on() {
+    // tangency-labs/solidcraft#41154: a barrel's wall whose meridian is an arc 0.00002 mm off its
+    // chord from (rho, h) = (18.760948, 0) to (18.36179, 6.097183), a circle of radius some 223 m
+    // whose centre is past the axis. The polygon (p0, p1, p2) with p1 at `t` from the chord's
+    // middle, square to the chord and away from the axis, and the middle weight
+    // a / sqrt(a^2 + t^2), a the half chord, is the arc of the circle centred a^2 / t from the
+    // middle on the other side, of radius (a / t) sqrt(a^2 + t^2): it passes p0 and p2 square to
+    // the polygon's legs there, and its sagitta is about t / 2.
+    let k = Kernel::default();
+    let ((r0, h0), (r2, h2)) = ((18.760_948_f64, 0.0_f64), (18.361_79_f64, 6.097_183_f64));
+    let t = 4.2e-5_f64;
+    let (dr, dh) = (r2 - r0, h2 - h0);
+    let a = 0.5 * (dr * dr + dh * dh).sqrt();
+    let (along, out) = (
+        (dr / (2.0 * a), dh / (2.0 * a)),
+        (dh / (2.0 * a), -dr / (2.0 * a)),
+    );
+    let middle = (0.5 * (r0 + r2), 0.5 * (h0 + h2));
+    let p1 = (middle.0 + out.0 * t, middle.1 + out.1 * t);
+    let weight = a / (a * a + t * t).sqrt();
+    let origin = Vec3::new(5.0, -5.0, 100.0);
+    let form = revolve(
+        origin,
+        &[(r0, h0, 1.0), (p1.0, p1.1, weight), (r2, h2, 1.0)],
+        2,
+    );
+    let read = revolved_arc_of(&k, &Surface::new(SurfaceKind::BSpline(form)), 0.0).unwrap();
+    let Some(arc @ Implicit::Torus { major, .. }) = read else {
+        panic!("not read as an arc: {read:?}");
+    };
+    assert!(major < 0.0, "{arc:?}");
+    // The circle's points on the wall and carried on 1.4 and 2.8 mm past each end, on both
+    // sides of the quarter turn: the read arc holds them to a tenth of the 1e-7 mm an arc carried
+    // on is held to (the offset's `stays_on`). Read about the axis, it missed them by more.
+    let (x, y, z) = tilted();
+    let (off, radius) = (a * a / t, (a / t) * (a * a + t * t).sqrt());
+    let centre = (middle.0 - out.0 * off, middle.1 - out.1 * off);
+    let half = det::atan2(a, off);
+    for turn in [
+        -half - 2.8 / radius,
+        -half - 1.4 / radius,
+        -half,
+        0.0,
+        half,
+        half + 1.4 / radius,
+        half + 2.8 / radius,
+    ] {
+        let (s, c) = det::sin_cos(turn);
+        let rho = centre.0 + radius * (out.0 * c + along.0 * s);
+        let h = centre.1 + radius * (out.1 * c + along.1 * s);
+        for p in [origin + x * rho + z * h, origin + y * rho + z * h] {
+            let missed = arc.distance(p).abs();
+            assert!(missed <= 1e-8, "{missed} at {turn}: {arc:?}");
+        }
+    }
 }
 
 #[test]

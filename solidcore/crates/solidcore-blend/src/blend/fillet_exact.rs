@@ -100,8 +100,10 @@ pub use crate::blend::fillet_exact::class::{
     circle_chord_wedge, class_surface, classify_ball_on_collapsed_offset, classify_blend_spine,
     classify_supports, BlendQuadric, BlendSpine, ClassInputs, ExactBlend, QuadricKind,
 };
+use crate::blend::fillet_exact::rational::FilletGeomParts;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId};
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType};
+use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, BlendInput};
 use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::vector2d::Point2;
@@ -279,7 +281,7 @@ fn focal_offset(
 fn edge_match(
     k: &Kernel,
     surface: &Surface,
-    curve: &crate::curve::curve::Curve,
+    curve: &Curve,
     ivl: crate::geom::extent1d::Extent1d,
     off: f64,
     tol: f64,
@@ -806,7 +808,8 @@ pub fn ball_zone_state(
     );
 
     // each end of the edge: does the plane through it square to the edge hold the centre?
-    for (end, t) in [ivl.min(), ivl.max()].into_iter().enumerate() {
+    let (from, to) = (ivl.min(), ivl.max());
+    for (end, (t, far)) in [(from, to), (to, from)].into_iter().enumerate() {
         let pv = curve.evaluate(k, t, 1, true, false)?;
         let (Some(&v), Some(&d)) = (pv.first(), pv.get(1)) else {
             return Ok(CollapsedBallZone::Unclassified);
@@ -814,6 +817,7 @@ pub fn ball_zone_state(
         let Ok(along) = d.unitize() else {
             return Ok(CollapsedBallZone::Unclassified);
         };
+        let far = curve.evaluate_point(k, far)?;
         if end_runs_on(b, e, v, tol, joined)? {
             continue;
         }
@@ -848,7 +852,12 @@ pub fn ball_zone_state(
         // and the end is judged by the plane square to the edge, as any other. (Not for a
         // round with a concave edge at that end, a wall's foot or a notch's floor: there the
         // two ends' arcs are made one across the touch point, a pole of the ball's face,
-        // which must keep a vertex)
+        // which must keep a vertex. Where the blend runs on past the edge's other end and does
+        // not come back to that side there ([`runs_on_clear_of`]), there is no second arc to
+        // make one with, so a wall's foot that passes through that pole ([`FOOT_AT_POLE`]) ends
+        // it as a convex edge does, whether or not the side reaches as far as the centre. That
+        // holds for a wall square to the round it meets ([`square_to`]): beside a slanted one the
+        // round's arc on the ball is not the edge)
         let side_holds_touch = match (touches_at_one_point(&other), faces.get(usize::from(c == 0)))
         {
             (true, Some(other_face)) => {
@@ -858,8 +867,11 @@ pub fn ball_zone_state(
                     Some((centre, touch)) if !crossed.is_empty() => {
                         faces_hold(k, b, &crossed, touch, approx)? == Some(true)
                             && !(faces_hold(k, b, &crossed, centre, approx)? == Some(true)
-                                && all_flat(k, b, &crossed)?
+                                && planes_hold(k, b, &crossed, centre, approx)?
                                 && (chamfer || edges_at_end_convex(k, b, e, v, tol)?))
+                            && !(square_to(&here, &other, face_radius, tol * FOOT_AT_POLE)
+                                && planes_hold(k, b, &crossed, centre, tol * FOOT_AT_POLE)?
+                                && runs_on_clear_of(b, e, far, tol, joined, &crossed)?)
                     }
                     _ => false,
                 }
@@ -1123,17 +1135,77 @@ fn faces_hold(
     Ok(Some(true))
 }
 
-/// Not the fork's: whether every face of `faces` is flat.
+/// Not the fork's: whether a ball of `radius` with its centre on the axis `line` meets the flat
+/// face offset to `other` square: over the ball's radius the axis leaves the plane's normal by at
+/// most `tol`. The ball then touches the round about that axis along the edge itself.
+fn square_to(line: &BlendQuadric, other: &BlendQuadric, radius: f64, tol: f64) -> bool {
+    line.kind == QuadricKind::Line
+        && other.kind == QuadricKind::Plane
+        && line.dir.cross(other.dir).length() * radius <= tol
+}
+
+/// Not the fork's: whether the blend runs on past the edge `e`'s end `at` ([`end_runs_on`]) over
+/// edges that do not end on a face of `sides`. A second arc about the same centre does: a wall's
+/// half-round end drawn as two arcs, both ending on the face at its foot.
+///
+/// # Errors
+///
+/// Those of the topology lookups.
+fn runs_on_clear_of(
+    b: &Brep,
+    e: EdgeId,
+    at: Point3,
+    tol: f64,
+    joined: &[EdgeId],
+    sides: &[FaceId],
+) -> Result<bool> {
+    use crate::topology::{edge, vertex};
+    let mut runs_on = false;
+    let (start, end) = edge::start_end_vertices(b, e)?;
+    for v in [start, end].into_iter().flatten() {
+        if vertex::point(b, v)?.distance(at) > tol {
+            continue;
+        }
+        for next in vertex::edges(b, v, None)? {
+            if next == e || !joined.contains(&next) {
+                continue;
+            }
+            runs_on = true;
+            let (from, to) = edge::start_end_vertices(b, next)?;
+            for w in [from, to].into_iter().flatten().filter(|&w| w != v) {
+                if vertex::faces(b, w)?.iter().any(|f| sides.contains(f)) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(runs_on)
+}
+
+/// Not the fork's: how near a wall's foot must pass the pole of the ball that ends on it, as a
+/// share of the body's tolerance ([`ball_zone_state`]). A foot farther off, though within the
+/// tolerance, leaves a strip of the wall between the two that the blend does not take away.
+const FOOT_AT_POLE: f64 = 1.0e-3;
+
+/// Not the fork's: whether every face of `faces` is flat and its plane passes within `tol` of
+/// `point`. The whole plane is asked, not the part of it the face's surface covers: a side cuts
+/// the ball square through its centre also where the centre lies past the side's own edge.
 ///
 /// # Errors
 ///
 /// Those of the topology lookups and the evaluations.
-fn all_flat(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<bool> {
+fn planes_hold(k: &Kernel, b: &Brep, faces: &[FaceId], point: Point3, tol: f64) -> Result<bool> {
     for &f in faces {
         let Some(surface) = b.face(f)?.surface.as_ref() else {
             return Ok(false);
         };
-        if !surface.is_planar(k, EFF_ZERO)?.is_planar {
+        let plane = surface.is_planar(k, EFF_ZERO)?;
+        // a flat box's normal need not be a unit vector; one of no direction holds nothing
+        let Ok(normal) = plane.normal.unitize() else {
+            return Ok(false);
+        };
+        let distance = normal.dot(point - plane.point).abs();
+        if !(plane.is_planar && distance <= tol) {
             return Ok(false);
         }
     }
@@ -2173,7 +2245,6 @@ fn keep_definition(
     blend: &ExactBlend,
     fillet_geom: Option<FilletGeomId>,
 ) -> Result<()> {
-    use crate::curve::curve::CurveKind;
     let (Some(class), Some(inputs)) = (ExactClass::of_spine(blend.spine), blend.inputs) else {
         return Ok(());
     };
@@ -2191,18 +2262,50 @@ fn keep_definition(
         Some(g) => g,
         None => s.first_fillet_geom()?,
     };
-    let leader = match pseudo
-        .geom(g)?
-        .center_line_curve
-        .as_ref()
-        .map(crate::curve::curve::Curve::kind)
-    {
+    let round = exact_round(
+        s,
+        k,
+        blend,
+        class,
+        inputs,
+        pseudo.geom(g)?.center_line_curve.as_ref(),
+    )?;
+    let Some(surface) = pseudo.geom_mut(g)?.fillet_surface_mut(None)? else {
+        return Err(Failure::new(
+            OP,
+            BlendFailure::Defect {
+                why: "the fillet geometry has no surface though the exact build that just \
+                      succeeded stored one in it",
+            },
+        )
+        .with_status(SM_ERR_NULL_POINTER)
+        .into_error());
+    };
+    // The round keeps its definition only where it is proved; a net the certificate refuses
+    // refuses the fillet (definitions-and-certificates.md §7.1, §7.4), never kept bare.
+    round.recertify(k, surface)?;
+    surface.set_exact_round(Some(round));
+    Ok(())
+}
+
+/// The definition of a round of `class`: its supports (the faces the class was read off), the
+/// ball's radius and the centre line `leader`.
+fn exact_round(
+    s: &FilletSolver,
+    k: &Kernel,
+    blend: &ExactBlend,
+    class: ExactClass,
+    inputs: ClassInputs,
+    leader: Option<&Curve>,
+) -> Result<ExactRound> {
+    use crate::curve::curve::CurveKind;
+    let leader = match leader.map(Curve::kind) {
         Some(CurveKind::BSpline(c)) => Some(c),
         Some(CurveKind::Line(c)) => Some(c.base()),
         Some(CurveKind::Ellipse(c)) => Some(c.base()),
         _ => None,
     };
-    let round = ExactRound::create(
+    ExactRound::create(
         k,
         class,
         [
@@ -2228,23 +2331,36 @@ fn keep_definition(
         blend.radius,
         leader,
         inputs,
-    )?;
-    let Some(surface) = pseudo.geom_mut(g)?.fillet_surface_mut(None)? else {
-        return Err(Failure::new(
-            OP,
-            BlendFailure::Defect {
-                why: "the fillet geometry has no surface though the exact build that just \
-                      succeeded stored one in it",
-            },
-        )
-        .with_status(SM_ERR_NULL_POINTER)
-        .into_error());
+    )
+}
+
+/// Whether the round `parts` of a rational spine is proved to be the round of the faces its
+/// class was read off ([`ExactRound::recertify`]), so [`keep_definition`] can keep it.
+///
+/// The class is read within the body's tolerance, the proof holds to rounding. Two cylinders of
+/// one radius whose axes miss each other by 1e-13 (the two halves of a mirrored sketch) are
+/// read as meeting, yet no conic lies on both their offsets: the ball's arcs along it are a
+/// round of other faces. That is no fault of the input, only not the exact class's case: the
+/// round is then traced, with the distance its trace proves.
+///
+/// # Errors
+///
+/// Those of copying the supports, and any failure of the proof but its refusal.
+fn proves_definition(
+    s: &FilletSolver,
+    k: &Kernel,
+    blend: &ExactBlend,
+    parts: &FilletGeomParts,
+) -> Result<bool> {
+    let (Some(class), Some(inputs)) = (ExactClass::of_spine(blend.spine), blend.inputs) else {
+        return Ok(true);
     };
-    // The round keeps its definition only where it is proved; a net the certificate refuses
-    // refuses the fillet (definitions-and-certificates.md §7.1, §7.4), never kept bare.
-    round.recertify(k, surface)?;
-    surface.set_exact_round(Some(round));
-    Ok(())
+    let round = exact_round(s, k, blend, class, inputs, parts.center_line.as_ref())?;
+    match round.recertify(k, &parts.surface) {
+        Ok(_) => Ok(true),
+        Err(SolidError::InvalidInput { .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Not the fork (#17875): a chamfer of the circle class keeps its definition, the chord
@@ -2566,18 +2682,15 @@ fn exact_fillet_geom_of_class(
         }
         // tangency-labs/smlib@0061c41 (conic) and 1b5f1e7 (conic pair): the exact
         // rational surface of the ball's arcs
-        BlendSpine::Conic | BlendSpine::ConicPair => {
-            spine_geom::calc_rational_spine_fillet_geom(
-                ops,
-                k,
-                b,
-                pseudo,
-                blend,
-                tsects,
-                fillet_geom,
-            )?;
-            Ok(true)
-        }
+        BlendSpine::Conic | BlendSpine::ConicPair => spine_geom::calc_rational_spine_fillet_geom(
+            ops,
+            k,
+            b,
+            pseudo,
+            blend,
+            tsects,
+            fillet_geom,
+        ),
         // tangency-labs/smlib@dda3b5d: faces touching at one point, exact on their nodal
         // quartic
         BlendSpine::NodalQuartic => {
@@ -2600,8 +2713,7 @@ fn exact_fillet_geom_of_class(
                 blend,
                 tsects,
                 fillet_geom,
-            )?;
-            Ok(true)
+            )
         }
         BlendSpine::Traced => Ok(false),
     }

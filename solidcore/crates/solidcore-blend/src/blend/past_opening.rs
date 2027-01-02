@@ -45,6 +45,8 @@ use crate::blend::fill_past_rim::{
     Ruling,
 };
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::blend::run_out::{one, RunOutKind};
+use crate::blend::straight_wedge::flat_wedge;
 use crate::math::Vec2;
 use crate::prism::profile::{Loop2, Seg2};
 use crate::query::api_queries::face_bounding_box;
@@ -52,6 +54,7 @@ use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::implicit::Implicit;
 use crate::topology::brep::seam_turn::join_split_ends;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, SolidError, Vec3};
 
@@ -62,11 +65,15 @@ const OP: &str = "blend::past_opening::plan";
 /// round: room for the round's section about the edge.
 const MARGIN: f64 = 4.0;
 
+/// How far past the round's band, in the band's width, the walls beside an end reach for the
+/// column to end there ([`beside_end`]): room for the round within the column's sides.
+const BAND_CLEAR: f64 = 1.125;
+
 /// How near the picked edges' middles lie to the filled part's edges that carry them, and the
 /// walls' edges to the floor's outline seen along the walls, in sizes of the part
 /// ([`PastOpening::tolerance`]): the booleans that build the fill rebuild the faces' trims, and
 /// the outline is read from the floor's edges' ends.
-const FIND: f64 = 1e-6;
+pub(super) const FIND: f64 = 1e-6;
 
 /// The material of one of the round's faces carried on across the opening, as a solid
 /// reaching past the column every way.
@@ -115,8 +122,9 @@ pub enum Support {
 pub struct PastOpening {
     /// The face the round ends on: a wall of the opening.
     pub wall: FaceId,
-    /// The face the opening's walls stand on.
-    pub floor: FaceId,
+    /// The face the opening's walls stand on; `None` where only its walls beside the end are
+    /// read ([`beside_end`]).
+    pub floor: Option<FaceId>,
     /// The unit direction the walls are ruled along, up out of the opening.
     pub direction: Vec3,
     /// The profile's frame, square to the direction: its origin and unit `x` and `y`, with
@@ -132,8 +140,10 @@ pub struct PastOpening {
     /// floor through a thin back wall. `None` when [`Self::levels`]`[0]` already stops at a
     /// perpendicular planar floor, or when the floor has no such bounding surface.
     pub floor_bound: Option<Support>,
-    /// The material of the round's two faces at its end, carried on.
-    pub supports: [Support; 2],
+    /// The material of the round's two faces at its end, carried on; of the one face that leans
+    /// on the end face, for a convex round carried past a flat end
+    /// ([`crate::blend::past_flat_end`]).
+    pub supports: Vec<Support>,
     /// The material of the faces the opening's walls rise to over the floor (the part's top
     /// where the opening was cut down from it): the fill stays below them, within the part's
     /// own outline.
@@ -222,7 +232,7 @@ fn invalid(why: &'static str) -> SolidError {
 /// The material of the face `f` beside the edge use `u` at its parameter `t`, as a solid
 /// reaching past the box of corners `corners` (a cone's ending at its apex where the box
 /// reaches it); `None` for a face not on a plane, cylinder or cone.
-fn support(
+pub(super) fn support(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
@@ -899,13 +909,13 @@ fn plan_at(
         }
         let plan = PastOpening {
             wall,
-            floor,
+            floor: Some(floor),
             direction: d,
             frame,
             profile,
             levels,
             floor_bound,
-            supports: [*a, *c],
+            supports: vec![*a, *c],
             lids,
             end,
             beyond,
@@ -917,7 +927,188 @@ fn plan_at(
         }
         found = Some(plan);
     }
+    if found.is_none() && !runs_on {
+        return beside_end(
+            k,
+            b,
+            (e, v, wall),
+            (end, onward, t_end),
+            [radius, tol, near, size],
+        );
+    }
     Ok(found)
+}
+
+/// [`plan_at`] for an opening that is no column as a whole (one with an arched wall farther on,
+/// or open at both ends): only its walls beside the chain's end matter. Where the end's wall is
+/// narrower than the round (the small break of the corner two walls meet in), the round goes on
+/// to the walls next to it, and no one face ends it.
+///
+/// The edge is straight between two flat faces, and on each of them the walls' feet run from the
+/// end, each wall flat and all ruled along one direction, until they are out of the round's band.
+/// Seen along that direction the feet run on across the edge without turning back, so the strip
+/// before them, as far as the round's support solids reach along the edge, is the column: what
+/// it holds of the part is not taken, and past the band nothing of the round comes near it.
+/// `None` for anything else, and where the end's wall holds the whole round, whose refusal then
+/// has another reason.
+fn beside_end(
+    k: &Kernel,
+    b: &mut Brep,
+    (e, v, wall): (EdgeId, VertexId, FaceId),
+    (end, onward, t_end): (Point3, Vec3, f64),
+    [radius, tol, near, size]: [f64; 4],
+) -> Result<Option<PastOpening>> {
+    let Some(w) = flat_wedge(k, b, e, tol)? else {
+        return Ok(None);
+    };
+    let Some(reach) = one(&w, RunOutKind::Round, radius, size, tol).map(|s| s.reach) else {
+        return Ok(None);
+    };
+    let clear = reach * BAND_CLEAR;
+    let mut walls = vec![wall];
+    let mut feet: [Vec<Point3>; 2] = Default::default();
+    for ((&face, &into), foot) in w.faces.iter().zip(&w.into).zip(&mut feet) {
+        let boundary = face_edges(b, face)?;
+        let (mut at, mut last) = (v, e);
+        loop {
+            k.check_cancelled(OP)?;
+            let mut next = None;
+            for &f in &boundary {
+                let (Some(s), Some(t)) = edge::start_end_vertices(b, f)? else {
+                    continue;
+                };
+                if f != last && (s == at) != (t == at) {
+                    let step = (f, if s == at { t } else { s });
+                    if next.replace(step).is_some() {
+                        return Ok(None);
+                    }
+                }
+            }
+            let Some((f, on)) = next else {
+                return Ok(None);
+            };
+            let mut beside = edge::faces(b, f, None)?;
+            beside.retain(|&g| g != face);
+            let &[g] = beside.as_slice() else {
+                return Ok(None);
+            };
+            if !walls.contains(&g) {
+                walls.push(g);
+            }
+            let p = vertex::point(b, on)?;
+            foot.push(p);
+            if (p - end).dot(into) > clear {
+                break;
+            }
+            if on == v || foot.len() > boundary.len() {
+                return Ok(None);
+            }
+            (at, last) = (on, f);
+        }
+    }
+    if walls.len() < 2 {
+        return Ok(None);
+    }
+    let mut rulings = Vec::with_capacity(walls.len());
+    for &g in &walls {
+        match exact_ruling(k, b, g)? {
+            Some(r @ Ruling::Plane { .. }) => rulings.push(r),
+            _ => return Ok(None),
+        }
+    }
+    let Some(d) = walls_direction(&rulings, onward) else {
+        return Ok(None);
+    };
+    // up out of the part: the round's faces both look that way
+    let [n0, n1] = w.normals;
+    let d = if (n0 + n1).dot(d) < 0.0 { d * -1.0 } else { d };
+    if n0.dot(d).min(n1.dot(d)) <= crate::blend::fill_past_rim::SQUARE {
+        return Ok(None);
+    }
+    let frame = frame_square_to(end, d)?;
+    let along = seen(&frame, end + onward);
+    let length = crate::math::det::hypot(along[0], along[1]);
+    if length.is_nan() || length <= crate::blend::fill_past_rim::SQUARE {
+        return Ok(None);
+    }
+    // the feet from the far end of the one to that of the other, each farther across the edge
+    let [first, second] = &feet;
+    let line: Vec<[f64; 2]> = first
+        .iter()
+        .rev()
+        .chain(std::iter::once(&end))
+        .chain(second)
+        .map(|&p| seen(&frame, p))
+        .collect();
+    let across = |q: [f64; 2]| (q[1] * along[0] - q[0] * along[1]) / length;
+    let steps = || line.iter().zip(line.iter().skip(1));
+    let onto = |sign: f64| steps().all(|(&p, &q)| (across(q) - across(p)) * sign > near);
+    if !(onto(1.0) || onto(-1.0)) {
+        return Ok(None);
+    }
+    let margin = MARGIN * radius;
+    let (Some(&from), Some(&to)) = (line.first(), line.last()) else {
+        return Ok(None);
+    };
+    // past the farthest foot along the edge, by the margin
+    let ahead = |q: [f64; 2]| (q[0] * along[0] + q[1] * along[1]) / length;
+    let far = line.iter().map(|&q| ahead(q)).fold(0.0, f64::max) + margin;
+    let out = |q: [f64; 2]| {
+        let by = (far - ahead(q)) / length;
+        [q[0] + along[0] * by, q[1] + along[1] * by]
+    };
+    let mut corners: Vec<[f64; 2]> = line.iter().copied().chain([out(to), out(from)]).collect();
+    // counter-clockwise, as the outer loop runs
+    let sides = || corners.iter().zip(corners.iter().cycle().skip(1));
+    if sides().map(|(a, b)| a[0] * b[1] - a[1] * b[0]).sum::<f64>() < 0.0 {
+        corners.reverse();
+    }
+    let outline = corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&a, &b)| Piece::Line { a, b })
+        .collect();
+    let profile = vec![outline];
+    let Some([lo, hi]) = profile_box(&profile) else {
+        return Ok(None);
+    };
+    let levels = [-margin, margin];
+    let [o, x, y] = frame;
+    let corners: Vec<Point3> = (0..8)
+        .map(|i| {
+            let px = if i & 1 == 0 { lo[0] } else { hi[0] };
+            let py = if i & 2 == 0 { lo[1] } else { hi[1] };
+            o + x * px + y * py + d * (if i & 4 == 0 { -margin } else { margin })
+        })
+        .collect();
+    let (Some(&near_corner), Some(&far_corner)) = (corners.first(), corners.last()) else {
+        return Ok(None);
+    };
+    let box_reach = (far_corner - near_corner).length() + margin;
+    let mut supports = Vec::with_capacity(2);
+    for s in w.faces {
+        let Some(u) = edge::edgeuse_of_face(b, e, Some(s))? else {
+            return Ok(None);
+        };
+        supports.extend(support(k, b, s, u, t_end, &corners, box_reach)?);
+    }
+    let &[a, c] = supports.as_slice() else {
+        return Ok(None);
+    };
+    Ok(Some(PastOpening {
+        wall,
+        floor: None,
+        direction: d,
+        frame,
+        profile,
+        levels,
+        floor_bound: None,
+        supports: vec![a, c],
+        lids: Vec::new(),
+        end,
+        beyond: end + onward * (0.25 * radius),
+        tolerance: near,
+    }))
 }
 
 /// Not upstream (T-7369): whether the chain `edges` runs on straight through `v` where an

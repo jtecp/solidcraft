@@ -29,7 +29,19 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ConfigRowParams>(), &["refuse_failures", "row"]);
     assert_keys(
         input_schema_for::<ConfigConfigureParams>(),
-        &["appearances", "component_appearances", "face_appearances", "features", "folders", "joints", "materials", "occurrences", "params", "welds"],
+        &[
+            "appearances",
+            "component_appearances",
+            "face_appearances",
+            "features",
+            "folders",
+            "joints",
+            "materials",
+            "occurrences",
+            "only_in",
+            "params",
+            "welds",
+        ],
     );
     assert_keys(
         input_schema_for::<ConfigColumnParams>(),

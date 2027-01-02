@@ -12,11 +12,16 @@
 //! away again. The column's sides are the opening's own walls, so nothing of the fill is left
 //! outside the opening, and the round outside the column is the one on the part before the
 //! opening was cut.
+//!
+//! A convex round that runs off its wall just before a flat end is built the same way on the part
+//! carried on past that end ([`solidcore::blend::past_flat_end`], [`Past::FlatEnd`]).
 
 use solidcore::blend::fill_past_rim::Piece;
+use solidcore::blend::past_flat_end;
 use solidcore::blend::past_opening::{edges_through, join_run_on, plan, PastOpening, Support};
 use solidcore::blend::round_into_wall::{end_points, is_an_end};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
+use solidcore::topology::brep::p5::remove_splits_of_one_surface;
 use solidcore::{EntityRef, Vec3};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
@@ -184,8 +189,67 @@ fn within(column: &Body, s: Support) -> Result<Option<Body>> {
     }
 }
 
+/// Merges the faces carried on into `columns` with the part's own in `filled`: the union keeps
+/// the edge between two pieces of a cylinder where one is held as a spline, and a round's wall is
+/// not to end there. Only edges and vertices on the columns are taken out; the part's own stay.
+///
+/// # Errors
+/// The kernel's, reading the edges and merging the faces.
+fn faces_run_on(filled: &Body, columns: &[Body]) -> Result<()> {
+    let (mids, points) = with_body("round_past_opening", filled, |k, b| {
+        let mut mids = Vec::new();
+        for e in b.edge_list().to_vec() {
+            mids.push(edge_point(k, b, e)?);
+        }
+        let mut points = Vec::new();
+        for v in b.vertex_list().to_vec() {
+            points.push(Some(a3(solidcore::topology::vertex::point(b, v)?)));
+        }
+        Ok(Ok::<_, Error>((mids, points)))
+    })??;
+    let off = |q: &Option<[f64; 3]>| -> Result<bool> {
+        let Some(q) = *q else { return Ok(true) };
+        for col in columns {
+            if col.classify_point(q)? != PointClass::Outside {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let edges_off = mids.iter().map(off).collect::<Result<Vec<_>>>()?;
+    let points_off = points.iter().map(off).collect::<Result<Vec<_>>>()?;
+    with_body("round_past_opening", filled, |k, b| {
+        let kept: Vec<_> = b
+            .edge_list()
+            .iter()
+            .zip(&edges_off)
+            .filter_map(|(&e, &off)| off.then_some(e))
+            .collect();
+        let fixed: Vec<_> = b
+            .vertex_list()
+            .iter()
+            .zip(&points_off)
+            .filter_map(|(&v, &off)| off.then_some(v))
+            .collect();
+        remove_splits_of_one_surface(k, b, Some(&kept), Some(&fixed))?;
+        b.refresh_cached_topology();
+        Ok(Ok::<_, Error>(()))
+    })?
+}
+
+/// What the round is carried on past.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Past {
+    /// A concave round, past the opening its end lies on the wall of.
+    Opening,
+    /// A convex round, past the flat face it ends on beside a smooth edge of its wall
+    /// ([`solidcore::blend::past_flat_end`]), by this many radii.
+    FlatEnd(f64),
+}
+
 /// The concave round of `each` (one radius) on the edges at `edges` of `body` (through
-/// `order`), refused as overflowing its end on an opening's wall, built as the module says.
+/// `order`), refused as overflowing its end on an opening's wall, built as the module says (or a convex one
+/// past its flat end: `past`).
 /// `body` takes the result; the faces the round made, by index in its face list. `None`,
 /// `body` untouched, where the kernel plans no such end, a boolean gives nothing, the edges are
 /// not found again on the filled part, one of them runs on past the openings there into an edge
@@ -201,6 +265,7 @@ pub(super) fn round_past_opening(
     each: &[f64],
     options: BlendOptions,
     split: SplitEnds,
+    past: Past,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&radius) = each.first() else {
         return Ok(None);
@@ -226,7 +291,11 @@ pub(super) fn round_past_opening(
                 _ => return Ok(Ok(None)),
             }
         }
-        let Some(plans) = plan(k, b, &picked, radius)? else {
+        let plans = match past {
+            Past::Opening => plan(k, b, &picked, radius)?,
+            Past::FlatEnd(by) => past_flat_end::plan(k, b, &picked, radius, by)?,
+        };
+        let Some(plans) = plans else {
             return Ok(Ok(None));
         };
         let mut mids = Vec::with_capacity(picked.len());
@@ -260,7 +329,7 @@ pub(super) fn round_past_opening(
         {
             continue;
         }
-        'support: for s in p.supports {
+        'support: for &s in &p.supports {
             // (T-7369) a face whose material the column does not reach (the wall a pocket's
             // rim only touches) fills nothing
             let Some(mut fill) = within(&col, s)? else {
@@ -291,6 +360,9 @@ pub(super) fn round_past_opening(
     }
     if columns.is_empty() {
         return Ok(None);
+    }
+    if matches!(past, Past::FlatEnd(_)) {
+        faces_run_on(&filled, &columns)?;
     }
     // the part's curves the fill cut at the columns' sides, joined again
     let points = with_body("round_past_opening", &filled, |_, b| {
@@ -375,7 +447,11 @@ pub(super) fn round_past_opening(
         };
         let mut inside = false;
         for col in &columns {
-            if col.classify_point(mid)? == PointClass::Inside {
+            // the edges past a flat end lie on the column's sides, which carry the wall on
+            let at = col.classify_point(mid)?;
+            if at == PointClass::Inside
+                || (matches!(past, Past::FlatEnd(_)) && at != PointClass::Outside)
+            {
                 inside = true;
                 break;
             }
@@ -537,6 +613,105 @@ mod tests {
         for end in &ends[0] {
             let at_v = Vec3::new(end[0], end[1], end[2]).distance(Vec3::new(5.0, 5.0, 2.0)) < 1e-6;
             assert!(!at_v, "a plan ends at the L's turn: {ends:?}");
+        }
+    }
+    /// The valley of two slopes z = x/2 and z = y/2, of a plate cut off at x + y = 4, runs up to
+    /// an opening, symmetric about the valley's plane x = y. Its corner at (6, 6) is broken by
+    /// 0.2, and the walls x = 6 and y = 6 beside that break end at 6.6, where the opening widens
+    /// by 1.5. The round along the valley is wider than all of these: it ends on the break, on the
+    /// walls beside it and on the next ones, five walls in all.
+    ///
+    /// With u along and w across the valley seen from above, a vertical section across it is the
+    /// V of slope k = 1/(2 q) each way, q the root of 2, at every u, and the ball's cylinder an
+    /// ellipse of half axes r across and m = r (1 + k^2)^(1/2) up. They touch at w = r sin t,
+    /// tan t = k r / m, so the fill is (k r sin t + m cos t) - m (1 - w^2/r^2)^(1/2) - k |w| high.
+    /// It runs from u = 4 / q to 12.2 / q before the break, |w| <= 0.2 / q, to 6 q + |w| before
+    /// the walls beside it, |w| <= 0.6 / q, and to 6.6 q - |w| before the next ones.
+    #[test]
+    fn a_round_ends_on_a_narrow_break_and_the_short_walls_beside_it() {
+        use crate::blend::blend;
+        use crate::blend::round_into_wall::swept;
+        use crate::sweep::Curve;
+        let prism = |points: &[[f64; 3]], along: Vec3, length: f64| {
+            let sides: Vec<Curve> = (0..points.len())
+                .map(|i| Curve::Line {
+                    start: points[i],
+                    end: points[(i + 1) % points.len()],
+                })
+                .collect();
+            swept(&sides, along, length).unwrap()
+        };
+        let slope = |turn: bool| {
+            let at = |[a, z]: [f64; 2]| if turn { [12.0, a, z] } else { [a, 0.0, z] };
+            let section = [[0.0, -2.0], [12.0, -2.0], [12.0, 6.0], [0.0, 0.0]].map(at);
+            let along = if turn {
+                Vec3::new(-1.0, 0.0, 0.0)
+            } else {
+                Vec3::new(0.0, 1.0, 0.0)
+            };
+            prism(&section, along, 12.0)
+        };
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let start = [[-1.0, -1.0, -3.0], [5.0, -1.0, -3.0], [-1.0, 5.0, -3.0]];
+        let opening = [
+            [6.2, 6.0],
+            [6.6, 6.0],
+            [6.6, 4.5],
+            [13.0, 4.5],
+            [13.0, 13.0],
+            [4.5, 13.0],
+            [4.5, 6.6],
+            [6.0, 6.6],
+            [6.0, 6.2],
+        ]
+        .map(|[x, y]| [x, y, -3.0]);
+        let mut part = boolean(slope(false), slope(true), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        for cut in [&start[..], &opening[..]] {
+            part = boolean(part, prism(cut, up, 12.0), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        let q = 2.0_f64.sqrt();
+        let k = 0.5 / q;
+        for r in [1.5, 2.0] {
+            let body = part.copy().unwrap();
+            let before = body.volume(1e-10).unwrap();
+            let edges = crate::pick::edges(&body, &[[4.0, 4.0, 2.0]], 1e-3)
+                .unwrap()
+                .unwrap();
+            let made = blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("radius {r}: {e:?}"))
+                .made;
+            assert!(!made.is_empty(), "radius {r}");
+            let m = r * (1.0 + k * k).sqrt();
+            let t = (k * r / m).atan();
+            let high =
+                |w: f64| k * r * t.sin() + m * t.cos() - m * (1.0 - (w / r).powi(2)).sqrt() - k * w;
+            let long = |w: f64| (12.2 / q).max(6.0 * q + w).min(6.6 * q - w) - 4.0 / q;
+            // by Simpson's rule between the walls' corners
+            let part = |a: f64, z: f64| {
+                let h = (z - a) / 2000.0;
+                (0..=2000)
+                    .map(|i| {
+                        let w = a + h * f64::from(i);
+                        let weight = match i {
+                            0 | 2000 => 1.0,
+                            i if i % 2 == 1 => 4.0,
+                            _ => 2.0,
+                        };
+                        weight * high(w) * long(w) * h / 3.0
+                    })
+                    .sum::<f64>()
+            };
+            let ends = [0.0, 0.2 / q, 0.6 / q, r * t.sin()];
+            let want = 2.0 * ends.windows(2).map(|e| part(e[0], e[1])).sum::<f64>();
+            let filled = body.volume(1e-10).unwrap() - before;
+            assert!(
+                (filled - want).abs() < 1e-6,
+                "radius {r}: {filled}, not {want}"
+            );
         }
     }
 }

@@ -105,6 +105,23 @@ pub(super) fn flat_wedge(
     e: EdgeId,
     tol: f64,
 ) -> Result<Option<StraightWedge>> {
+    wedge_between(k, b, e, tol, |k, b, face, _| {
+        Ok(plane_normal(k, b, face, tol)?.is_some())
+    })
+}
+
+/// [`flat_wedge`] of an edge between faces that `holds` takes, each with the edge's unit
+/// direction, in place of flat ones only. `into` is then a face's direction at the edge.
+///
+/// # Errors
+/// As [`straight_wedge`], and those of `holds`.
+pub(super) fn wedge_between(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    tol: f64,
+    holds: impl Fn(&Kernel, &Brep, FaceId, Vec3) -> Result<bool>,
+) -> Result<Option<StraightWedge>> {
     let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
         return Ok(None);
     };
@@ -142,7 +159,7 @@ pub(super) fn flat_wedge(
         return Ok(None);
     }
     for (face, n) in [(f0, n0), (f1, n1)] {
-        if plane_normal(k, b, face, tol)?.is_none() || n.dot(along).abs() > SQUARE {
+        if !holds(k, b, face, along)? || n.dot(along).abs() > SQUARE {
             return Ok(None);
         }
     }

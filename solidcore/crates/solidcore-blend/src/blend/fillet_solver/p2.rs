@@ -99,7 +99,7 @@
 //!   The later rail classification and trimming still use the faces' boundaries.
 
 use crate::blend::fillet_custom_solver::OffsetSurface;
-use crate::blend::fillet_exact::class::curves_cross;
+use crate::blend::fillet_exact::class::{curves_cross, has_line_chord};
 pub use crate::blend::fillet_exact::rational::FilletGeomParts;
 use crate::blend::fillet_exact::{circle_spine_station, BlendQuadric, ExactBlend, QuadricKind};
 use crate::blend::fillet_executive::p3::ErrorInfo;
@@ -1228,12 +1228,15 @@ impl FilletSolver {
         store_parts(ops.solver(), pseudo, fillet_geom, parts)
     }
 
-    /// Sweep the section of a two-offset blend along its exact line spine between planes.
-    /// A chord sweeps a plane and keeps its certified chord definition. A tangent conic
-    /// sweeps an exact rational surface by translation.
+    /// Sweep the section of a two-offset blend along its exact line spine, between planes and
+    /// cylinders along it ([`has_line_chord`]). A chord sweeps a plane and keeps its certified
+    /// chord definition: beside a cylinder too, whose rail is one of its rulings. A tangent
+    /// conic sweeps an exact rational surface by translation.
     ///
     /// The sweep extends along the spine as the trace requires, with u along the spine
-    /// and v across the section. Returns false where a support is curved.
+    /// and v across the section. Returns false, for the trace, where a support is of another
+    /// kind, and beside a cylinder where the chord's definition is not proved: a wall that is
+    /// a cylinder only within the body's tolerance need not carry its rail to rounding.
     ///
     /// # Errors
     ///
@@ -1249,15 +1252,15 @@ impl FilletSolver {
         tsects: &[TsectPnt],
         fillet_geom: Option<FilletGeomId>,
     ) -> Result<bool> {
-        // the chord's exact class is a line spine between planes; a plane beside a
-        // cylinder (also a line spine) keeps its traced chord and its definition
+        if !has_line_chord(blend) {
+            return Ok(false);
+        }
+        let mut flat = true;
         for rail in 0..2 {
-            if !matches!(
+            flat &= matches!(
                 Self::chord_support(ops, rail)?.kind(),
                 crate::surface::surface::SurfaceKind::Plane(_)
-            ) {
-                return Ok(false);
-            }
+            );
         }
         let (t_first, t_last) = first_last(tsects)?;
         let start_uv0 = t_first.uv_pos(SrfIndex::First);
@@ -1339,11 +1342,16 @@ impl FilletSolver {
                 ops,
                 k,
                 [start_pnt0, start_pnt1],
+                [start_uv0, t_first.uv_pos(SrfIndex::Second)],
                 [center0, center1],
                 b.tolerance(),
-            )?;
-            chord.recertify(k, &plane)?;
-            plane.set_exact_round(Some(chord));
+            )
+            .and_then(|chord| chord.recertify(k, &plane).map(|_| chord));
+            match chord {
+                Ok(chord) => plane.set_exact_round(Some(chord)),
+                Err(e) if flat => return Err(e),
+                Err(_) => return Ok(false),
+            }
             plane
         };
         let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
@@ -1426,8 +1434,9 @@ impl FilletSolver {
     }
 
     /// The definition [`FilletSolver::calc_line_spine_two_offset_geom`]'s plane keeps: the
-    /// chord between its two planar supports (`ExactRound::chord`), read at `feet` (the
-    /// rails' first ends) and the centre `centres[0]` on the offsets' line, with the
+    /// chord between its two supports (`ExactRound::chord`), read at `feet` (the rails' first
+    /// ends; on a curved support at `stations`, the solved foot's (u, v) on it, whose normal is
+    /// the same all along the ruling) and the centre `centres[0]` on the offsets' line, with the
     /// centre's signed offsets along the faces' normals; its sizes are those the solver
     /// was made for where they give those offsets, else the offsets' own at the wedge
     /// between the faces. The leader is the centre line from `centres[0]` to `centres[1]`;
@@ -1435,12 +1444,13 @@ impl FilletSolver {
     ///
     /// # Errors
     ///
-    /// `InvalidInput` for a support that is not a plane or sizes that fold;
+    /// `InvalidInput` for sizes that fold;
     /// those of the evaluations and the definition.
     fn line_spine_chord(
         ops: &dyn FilletSolverOps,
         k: &Kernel,
         feet: [Point3; 2],
+        stations: [Point2; 2],
         centres: [Point3; 2],
         tol: f64,
     ) -> Result<crate::surface::procedural_blend::exact::ExactRound> {
@@ -1455,16 +1465,17 @@ impl FilletSolver {
         let mut signed = [0.0; 2];
         let mut inward = [Vec3::ZERO; 2];
         let [foot0, foot1] = feet;
-        for (i, ((support, foot), other)) in
-            supports.iter().zip(feet).zip([foot1, foot0]).enumerate()
+        for (i, (((support, foot), station), other)) in supports
+            .iter()
+            .zip(feet)
+            .zip(stations)
+            .zip([foot1, foot0])
+            .enumerate()
         {
-            let SurfaceKind::Plane(pl) = support.kind() else {
-                return Err(SolidError::invalid_input(
-                    OP,
-                    "a chord's support is not a plane",
-                ));
+            let w = match support.kind() {
+                SurfaceKind::Plane(pl) => pl.project_point_to_uv_domain(foot),
+                _ => station,
             };
-            let w = pl.project_point_to_uv_domain(foot);
             let normal = support
                 .evaluate_normal(k, w, Side::Left, Side::Left)?
                 .unitize()?;

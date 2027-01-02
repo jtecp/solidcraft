@@ -24,6 +24,7 @@ use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::evaluate_surface_normal;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
+use crate::surface::recognise::analytic_of;
 use crate::topology::face::p2::{outer_faceuse, surface};
 use crate::topology::{edge, Brep, EdgeId, FaceId};
 
@@ -71,12 +72,14 @@ pub struct Ring {
     pub frame: [[f64; 4]; 4],
 }
 
-/// A flat or cylindrical face, with its outward side.
-enum Side {
+/// A flat, cylindrical or ring face, with its outward side.
+pub(super) enum Side {
     /// A point of the plane, and its normal out of the material.
     Plane(Point3, Vec3),
     /// A point of the axis, the axis, the radius, and whether the material is outside.
     Wall(Point3, Vec3, f64, bool),
+    /// A ring's centre and axis.
+    Ring(Point3, Vec3),
 }
 
 /// Face `f` as a [`Side`]; `None` for a face of any other kind.
@@ -84,10 +87,31 @@ enum Side {
 /// # Errors
 /// The kernel's errors reading and evaluating the face.
 fn side(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Side>> {
+    let support = surface(b, f)?.and_then(AnalyticSupport::of);
+    support.map_or(Ok(None), |a| side_as(k, b, f, a.implicit()))
+}
+
+/// [`side`], also of a face whose surface is exactly such a one in its NURBS form, as a drawn
+/// arc's wall is.
+///
+/// # Errors
+/// The kernel's errors reading and evaluating the face.
+pub(super) fn recognised_side(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Side>> {
     let Some(s) = surface(b, f)? else {
         return Ok(None);
     };
-    let Some(support) = AnalyticSupport::of(s).map(|a| a.implicit()) else {
+    match analytic_of(k, s, 0.0)? {
+        Some(known) if known.exact => side_as(k, b, f, known.implicit),
+        _ => Ok(None),
+    }
+}
+
+/// Face `f`, whose surface is `support`, as a [`Side`].
+///
+/// # Errors
+/// The kernel's errors reading and evaluating the face.
+fn side_as(k: &Kernel, b: &Brep, f: FaceId, support: Implicit) -> Result<Option<Side>> {
+    let Some(s) = surface(b, f)? else {
         return Ok(None);
     };
     let Some(used) = outer_faceuse(b, f)? else {
@@ -117,6 +141,7 @@ fn side(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Side>> {
                 normal.dot(across) < 0.0,
             ))
         }
+        Implicit::Torus { centre, axis, .. } => Some(Side::Ring(centre, axis)),
         _ => None,
     })
 }

@@ -71,7 +71,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::foot_on_surface;
-use super::proved_trim::{held_in_domain, proved_trim_gap};
+use super::proved_trim::{held_in_domain, lifted_trim, proved_trim_gap};
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletEdgeType, FilletGeomId, FilletVertexType};
 use crate::blend::fillet_geom::p4::set_edge_curve;
@@ -461,84 +461,44 @@ pub fn section_pair(k: &Kernel, pseudo: &FilletBrep, mitre: EdgeId) -> Result<Op
     }))
 }
 
-/// The mitre `mitre` of `corner` between the two rounds of `pair` ([`section_pair`]), built
-/// section by section and proved (module docs): the edge's curve through the stations, its
-/// trims on both rounds, and X and S at the end stations.
+/// The ends of a mitre, as its two constructions take them.
+struct MitreEnds {
+    /// The two rounds' parameters at X.
+    at_x: [Point2; 2],
+    /// Those at S.
+    at_s: [Point2; 2],
+    /// How far each round stands from the farther of the two points there.
+    end_gap: [f64; 2],
+    /// X and S.
+    points: [Point3; 2],
+    /// Whether the edge runs from S.
+    from_s: bool,
+    /// The corner's tolerance.
+    tol: f64,
+}
+
+/// The mitre through the points where the two rounds' sections cross ([`meet`]), proved on both
+/// rounds. The inner error names what the crossings miss: the corner's own points at the ends
+/// ([`NO_ENDS`]), or each other at a section ([`NO_STATION`]).
 ///
 /// # Errors
 ///
-/// `Unsupported`, naming what failed, where the mitre's ends are not on the rounds' sides,
-/// the rounds do not meet at a section or the curve is not proved within the corner's
-/// tolerance of both rounds; [`crate::error::SolidError::NotFound`] for a dangling id;
-/// those of the evaluations, the drops, the curve fits and the enclosure; cancellation.
-#[allow(clippy::too_many_lines)] // one construction
-pub fn section_mitre_curve(
+/// [`refused`] where the mitre through the stations is not proved; those of the evaluations, the
+/// fits and the enclosure; cancellation.
+fn mitre_through_stations(
     k: &Kernel,
-    target: &Brep,
-    pseudo: &mut FilletBrep,
-    corner: &FilletCorner,
-    mitre: EdgeId,
-    pair: SectionPair,
-) -> Result<()> {
-    let SectionPair {
-        s,
-        x,
+    surfaces: [&Surface; 2],
+    ends: &MitreEnds,
+    agree: f64,
+) -> Result<std::result::Result<MitreMade, &'static str>> {
+    let &MitreEnds {
+        at_x: [x0, x1],
+        at_s: [s0, s1],
+        end_gap: _,
+        points: [x_pnt, s_pnt],
         from_s,
-        eus,
-        geoms,
-        surfaces: [surface0, surface1],
-        order: _,
-    } = pair;
-    // rounds kept as their definitions: each evaluates as itself here, not as its net
-    let _scope = NetScope::exact(k);
-    let surfaces = [&surface0, &surface1];
-    let tol = corner.approx_tol_3d;
-    let x_pnt = pseudo.vertex_point(x)?;
-    let s_pnt = pseudo.vertex_point(s)?;
-    let agree = AGREE * (1.0 + x_pnt.max_dimension() + x_pnt.distance(s_pnt));
-
-    // X and S on each round: on its sides across, one each
-    let mut at_x = [Point2::default(); 2];
-    let mut at_s = [Point2::default(); 2];
-    for (ii, surface) in surfaces.into_iter().enumerate() {
-        let domain = surface.natural_uv_domain_with_nurb(k)?;
-        let (lo, hi) = (domain.min().y, domain.max().y);
-        let side = |v: f64| {
-            let reach = 1e-9 * (hi - lo);
-            if (v - lo).abs() <= reach {
-                Some(lo)
-            } else if (v - hi).abs() <= reach {
-                Some(hi)
-            } else {
-                None
-            }
-        };
-        let mut found = [Point2::default(); 2];
-        for (p, slot) in [x_pnt, s_pnt].into_iter().zip(&mut found) {
-            let dropped =
-                surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
-            if !dropped.success || dropped.gap > tol {
-                return Err(refused(NO_ENDS));
-            }
-            let Some(uv) = foot_on_surface(k, surface, p, dropped.result_uv)? else {
-                return Err(refused(NO_ENDS));
-            };
-            let Some(v) = side(uv.y) else {
-                return Err(refused(NO_ENDS));
-            };
-            *slot = Point2::new(uv.x, v);
-        }
-        let [x_uv, s_uv] = found;
-        if x_uv.y == s_uv.y {
-            return Err(refused(NO_ENDS));
-        }
-        if let (Some(x_slot), Some(s_slot)) = (at_x.get_mut(ii), at_s.get_mut(ii)) {
-            *x_slot = x_uv;
-            *s_slot = s_uv;
-        }
-    }
-    let [x0, x1] = at_x;
-    let [s0, s1] = at_s;
+        tol,
+    } = ends;
     // the station at t: 0 at X, 1 at S, the rounds' parameters across running together
     let station = |t: f64, guess: [f64; 2]| {
         let v = [x0.y + t * (s0.y - x0.y), x1.y + t * (s1.y - x1.y)];
@@ -553,10 +513,10 @@ pub fn section_mitre_curve(
     };
     let (Some(first), Some(last)) = (station(0.0, [x0.x, x1.x])?, station(1.0, [s0.x, s1.x])?)
     else {
-        return Err(refused(NO_STATION));
+        return Ok(Err(NO_STATION));
     };
     if first.point.distance(x_pnt) > tol || last.point.distance(s_pnt) > tol {
-        return Err(refused(NO_ENDS));
+        return Ok(Err(NO_ENDS));
     }
 
     // how the mitre leaves its two ends, as the edge runs (from S, against t)
@@ -565,7 +525,7 @@ pub fn section_mitre_curve(
         leaving(k, surfaces, &first, dv)?,
         leaving(k, surfaces, &last, dv)?,
     ) else {
-        return Err(refused(NO_STATION));
+        return Ok(Err(NO_STATION));
     };
     let ends = |pick: &dyn Fn(&Leaving) -> Vec3| {
         if from_s {
@@ -584,7 +544,7 @@ pub fn section_mitre_curve(
             let prev = stations.last().copied().unwrap_or(first);
             let guess = between(t, &prev, &last, (ii - 1) as f64 / count as f64, 1.0);
             let Some(found) = station(t, guess)? else {
-                return Err(refused(NO_STATION));
+                return Ok(Err(NO_STATION));
             };
             stations.push(found);
         }
@@ -648,6 +608,119 @@ pub fn section_mitre_curve(
         }
         count *= 2;
     };
+    Ok(Ok(MitreMade {
+        curve,
+        uvs,
+        x_end: first.point,
+        s_end: last.point,
+    }))
+}
+
+/// The mitre `mitre` of `corner` between the two rounds of `pair` ([`section_pair`]), built
+/// section by section and proved (module docs): the edge's curve through the stations, its
+/// trims on both rounds, and X and S at the end stations.
+///
+/// # Errors
+///
+/// `Unsupported`, naming what failed, where the mitre's ends are not on the rounds' sides,
+/// the rounds do not meet at a section or the curve is not proved within the corner's
+/// tolerance of both rounds; [`crate::error::SolidError::NotFound`] for a dangling id;
+/// those of the evaluations, the drops, the curve fits and the enclosure; cancellation.
+#[allow(clippy::too_many_lines)] // one construction
+pub fn section_mitre_curve(
+    k: &Kernel,
+    target: &Brep,
+    pseudo: &mut FilletBrep,
+    corner: &FilletCorner,
+    mitre: EdgeId,
+    pair: SectionPair,
+) -> Result<()> {
+    let SectionPair {
+        s,
+        x,
+        from_s,
+        eus,
+        geoms,
+        surfaces: [surface0, surface1],
+        order: _,
+    } = pair;
+    // rounds kept as their definitions: each evaluates as itself here, not as its net
+    let _scope = NetScope::exact(k);
+    let surfaces = [&surface0, &surface1];
+    let tol = corner.approx_tol_3d;
+    let x_pnt = pseudo.vertex_point(x)?;
+    let s_pnt = pseudo.vertex_point(s)?;
+    let agree = AGREE * (1.0 + x_pnt.max_dimension() + x_pnt.distance(s_pnt));
+
+    // X and S on each round: on its sides across, one each
+    let mut at_x = [Point2::default(); 2];
+    let mut at_s = [Point2::default(); 2];
+    let mut end_gap = [0.0_f64; 2];
+    for (ii, surface) in surfaces.into_iter().enumerate() {
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let (lo, hi) = (domain.min().y, domain.max().y);
+        let side = |v: f64| {
+            let reach = 1e-9 * (hi - lo);
+            if (v - lo).abs() <= reach {
+                Some(lo)
+            } else if (v - hi).abs() <= reach {
+                Some(hi)
+            } else {
+                None
+            }
+        };
+        let mut found = [Point2::default(); 2];
+        let mut worst = 0.0_f64;
+        for (p, slot) in [x_pnt, s_pnt].into_iter().zip(&mut found) {
+            let dropped =
+                surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
+            if !dropped.success || dropped.gap > tol {
+                return Err(refused(NO_ENDS));
+            }
+            let Some(uv) = foot_on_surface(k, surface, p, dropped.result_uv)? else {
+                return Err(refused(NO_ENDS));
+            };
+            let Some(v) = side(uv.y) else {
+                return Err(refused(NO_ENDS));
+            };
+            let snapped = Point2::new(uv.x, v);
+            worst = worst.max(surface.evaluate_point(k, snapped)?.distance(p));
+            *slot = snapped;
+        }
+        let [x_uv, s_uv] = found;
+        if x_uv.y == s_uv.y {
+            return Err(refused(NO_ENDS));
+        }
+        if let (Some(x_slot), Some(s_slot), Some(g_slot)) =
+            (at_x.get_mut(ii), at_s.get_mut(ii), end_gap.get_mut(ii))
+        {
+            *x_slot = x_uv;
+            *s_slot = s_uv;
+            *g_slot = worst;
+        }
+    }
+    let ends = MitreEnds {
+        at_x,
+        at_s,
+        end_gap,
+        points: [x_pnt, s_pnt],
+        from_s,
+        tol,
+    };
+    // At a tiny turn the rounds stand all but on each other along the whole mitre: their sections
+    // may cross beyond the tolerance from the corner's own points (solidcraft#43355), or, where a
+    // line runs into an arc at a hairline kink, not at all between them, the two touching there.
+    // The mitre then runs straight from X to S on one of them, and is as proved on both.
+    let made = match mitre_through_stations(k, surfaces, &ends, agree)? {
+        Ok(made) => made,
+        Err(missed) => mitre_across_ends(k, surfaces, &ends)?.ok_or_else(|| refused(missed))?,
+    };
+    let MitreMade {
+        curve,
+        uvs,
+        x_end,
+        s_end,
+    } = made;
 
     // S's place on the side edge, as the exact mitre notes it
     if let Some(EntityRef::Edgeuse(side_eu)) =
@@ -659,7 +732,7 @@ pub fn section_mitre_curve(
                 let dropped = side_curve.drop_point(
                     k,
                     &ivl,
-                    last.point,
+                    s_end,
                     None,
                     tol,
                     None,
@@ -674,8 +747,8 @@ pub fn section_mitre_curve(
         }
     }
     set_edge_curve(pseudo.brep_mut(), mitre, Some(curve))?;
-    pseudo.set_vertex_point(x, first.point)?;
-    pseudo.set_vertex_point(s, last.point)?;
+    pseudo.set_vertex_point(x, x_end)?;
+    pseudo.set_vertex_point(s, s_end)?;
     let [uv0, uv1] = uvs;
     for ((eu, g), uv) in eus.into_iter().zip(geoms).zip([uv0, uv1]) {
         pseudo.set_edgeuse_uv_curve(eu, Some(uv), true, true)?;
@@ -685,4 +758,104 @@ pub fn section_mitre_curve(
         .fillet_edge_mut(mitre)?
         .set_fillet_edge_type(FilletEdgeType::Precomputed);
     Ok(())
+}
+
+/// A mitre proved on both rounds: its curve, its trims on them, and its points at X and S.
+struct MitreMade {
+    curve: Curve,
+    uvs: [Curve; 2],
+    x_end: Point3,
+    s_end: Point3,
+}
+
+/// Mitre curve lifted from the parameter segment between `at_x` and `at_s` on one round and
+/// certified on both rounds within `tol` ([`proved_trim_gap`] and [`lifted_trim`]).
+///
+/// Used when two rounds meet at a tiny turn whose B-rep side edge lies within `tol` of both
+/// rounds while sitting further than `tol` from the analytic intersection of the two extended
+/// rounds (`solidcraft#43355`). Returns `None` if neither round produces a curve whose ends match
+/// `x_pnt` and `s_pnt` within `tol` and whose trims are certified on both rounds within `tol`.
+fn mitre_across_ends(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    ends: &MitreEnds,
+) -> Result<Option<MitreMade>> {
+    let &MitreEnds {
+        at_x: [x0, x1],
+        at_s: [sv0, sv1],
+        end_gap: [g0, g1],
+        points: [x_pnt, s_pnt],
+        from_s,
+        tol,
+    } = ends;
+    let [s0, s1] = surfaces;
+    let candidates = if g0 <= g1 {
+        [(false, s0, s1, x0, sv0), (true, s1, s0, x1, sv1)]
+    } else {
+        [(true, s1, s0, x1, sv1), (false, s0, s1, x0, sv0)]
+    };
+    let (start_pnt, end_pnt) = if from_s {
+        (s_pnt, x_pnt)
+    } else {
+        (x_pnt, s_pnt)
+    };
+    for (swapped, on, across, ux, us) in candidates {
+        let (start_uv, end_uv) = if from_s { (us, ux) } else { (ux, us) };
+        let domain = on.natural_uv_domain_with_nurb(k)?;
+        let mut uv_bspline = BSplineCurve::create_line_segment(
+            2,
+            Point3::new(start_uv.x, start_uv.y, 0.0),
+            Point3::new(end_uv.x, end_uv.y, 0.0),
+        )?;
+        held_in_domain(&mut uv_bspline, &domain)?;
+        let uv_line = Curve::from(uv_bspline);
+        let lifted = match on.lift_curve(
+            k,
+            &domain,
+            &uv_line,
+            &uv_line.natural_interval(),
+            tol / 10.0,
+            false,
+        ) {
+            Ok(lifted) => lifted.curve,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => continue,
+        };
+        let ivl = lifted.natural_interval();
+        let p_start = lifted.evaluate_point(k, ivl.min())?;
+        let p_end = lifted.evaluate_point(k, ivl.max())?;
+        if p_start.distance(start_pnt) > tol || p_end.distance(end_pnt) > tol {
+            continue;
+        }
+        let uv_on = if uv_line.natural_interval() == ivl
+            && proved_trim_gap(k, on, &uv_line, &lifted, ivl, tol)?.is_some()
+        {
+            uv_line
+        } else {
+            let Some(trim) = lifted_trim(k, on, &lifted, tol)? else {
+                continue;
+            };
+            trim
+        };
+        let Some(uv_across) = lifted_trim(k, across, &lifted, tol)? else {
+            continue;
+        };
+        let uvs = if swapped {
+            [uv_across, uv_on]
+        } else {
+            [uv_on, uv_across]
+        };
+        let (x_end, s_end) = if from_s {
+            (p_end, p_start)
+        } else {
+            (p_start, p_end)
+        };
+        return Ok(Some(MitreMade {
+            curve: lifted,
+            uvs,
+            x_end,
+            s_end,
+        }));
+    }
+    Ok(None)
 }

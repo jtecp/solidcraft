@@ -1,0 +1,1 @@
+blend: a chamfer round a rim that runs over a rounded corner keeps the sizes asked beside the curved walls, where it came out narrower than with the corner left sharp

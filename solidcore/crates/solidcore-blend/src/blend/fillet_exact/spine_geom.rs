@@ -30,6 +30,11 @@ use crate::topology::{edge, Brep};
 /// against the ball (its rails on their faces, every point at the radius from the spine)
 /// before it is kept.
 ///
+/// `false`, with nothing stored, where the ball's arcs are not proved to be the round of the
+/// faces ([`proves_definition`](super::proves_definition)): faces a hair off their class
+/// (cylinders a few units in the last place off crossing) have no exact round, and the caller
+/// traces theirs (not upstream).
+///
 /// # Errors
 ///
 /// Named [`BlendFailure`] causes with `SM_ERR` for unusable sections or nodal arcs,
@@ -46,7 +51,7 @@ pub fn calc_rational_spine_fillet_geom(
     blend: &ExactBlend,
     tsects: &[TsectPnt],
     fillet_geom: Option<FilletGeomId>,
-) -> Result<()> {
+) -> Result<bool> {
     let (Some(first), Some(last)) = (tsects.first(), tsects.last()) else {
         return Err(SolidError::invalid_input(OP, "no points"));
     };
@@ -405,7 +410,11 @@ pub fn calc_rational_spine_fillet_geom(
     }
 
     let parts = rational_spine_parts(k, blend, segs, arc, tol)?;
-    store_parts(ops.solver(), pseudo, fillet_geom, parts)
+    if arc && !super::proves_definition(ops.solver(), k, blend, &parts)? {
+        return Ok(false);
+    }
+    store_parts(ops.solver(), pseudo, fillet_geom, parts)?;
+    Ok(true)
 }
 
 /// How far, in tolerances, a trace's end centre may lie from the point where its round fades
