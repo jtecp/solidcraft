@@ -36,6 +36,16 @@ pub fn chains_by_own_sections() -> u64 {
     CHAINS.with(std::cell::Cell::get)
 }
 
+/// Whether chains keep offsets of their edges' own: not within [`without_own_sections`].
+pub(super) fn taken() -> bool {
+    !WITHOUT.with(std::cell::Cell::get)
+}
+
+/// Counts a chain in [`chains_by_own_sections`].
+pub(super) fn note_taken() {
+    CHAINS.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
 /// `f`, with the chains [`chains_by_own_sections`] counts chamfered as before solidcraft#41158.
 pub fn without_own_sections<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
@@ -178,7 +188,7 @@ pub(super) fn own_sections(
     members: &[Member],
 ) -> Result<Vec<Option<OwnOffsets>>> {
     let mut out: Vec<Option<OwnOffsets>> = members.iter().map(|_| None).collect();
-    if WITHOUT.with(std::cell::Cell::get) || super::open_chains_one_offset() {
+    if !taken() || super::open_chains_one_offset() {
         return Ok(out);
     }
     let mut seen: Vec<usize> = Vec::new();
@@ -199,7 +209,7 @@ pub(super) fn own_sections(
         let Some(made) = own_chain(k, b, &on_chain)? else {
             continue;
         };
-        CHAINS.with(|c| c.set(c.get().wrapping_add(1)));
+        note_taken();
         for ((index, _), offsets) in on_chain.iter().zip(made) {
             if let Some(slot) = out.get_mut(*index) {
                 *slot = Some(offsets);

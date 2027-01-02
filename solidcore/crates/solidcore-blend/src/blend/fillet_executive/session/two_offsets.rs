@@ -17,7 +17,7 @@
 //! section on the ball of radius the distance (#2793,
 //! `FilletSession::set_chamfers_as_before`). No recursion.
 
-use super::own_sections::{own_sections, Member, OffsetLaws, OwnOffsets};
+use super::own_sections::{self, own_sections, Member, OffsetLaws, OwnOffsets};
 use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
 use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
 use crate::blend::chamfer_section::{self, AskedFeet};
@@ -170,6 +170,9 @@ struct Prepared {
     exact: bool,
     /// Whether the first size is along the edge's second support.
     on_second: bool,
+    /// The angle between the faces' tangents at the chamfer's feet, where its distances are measured
+    /// on the faces' curves.
+    feet_wedge: Option<f64>,
 }
 
 /// What an edge says of the offsets its tangent chain takes ([`chain_takes_curved`]).
@@ -180,7 +183,8 @@ enum ChainMember {
     /// It keeps its straight section.
     Straight,
     /// No one pair of offsets holds the sizes on it: its section varies along it, as beside a
-    /// round that runs round a corner. It takes its neighbours'.
+    /// round that runs round a corner. It takes its neighbours', or is held at every station by
+    /// setbacks that give theirs at its ends.
     Varies,
 }
 
@@ -223,6 +227,50 @@ pub(super) fn section_bends(
         *slot = -convex * p.normal.dot(toward);
     }
     Ok(Some(bends))
+}
+
+/// How near to its face's own radius of curvature an offset comes at most
+/// ([`offsets_clear_axes`]), as a part of it.
+const SHORT_OF_AXIS: f64 = 0.98;
+
+/// Whether the offsets `offsets` off the faces of edge `id` (its blend edge use's first) stay short
+/// of each face's centres of curvature at the edge's middle.
+///
+/// # Errors
+///
+/// Those of the topology reads and the evaluations.
+fn offsets_clear_axes(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    offsets: [f64; 2],
+) -> Result<bool> {
+    let Some(u0) = edge::blend_edgeuse(k, b, id)? else {
+        return Ok(false);
+    };
+    let Some(u1) = eu1::radial(b, u0)? else {
+        return Ok(false);
+    };
+    let t = b.edge(id)?.interval.evaluate(0.5);
+    let o = BinormalOptions::default();
+    let e0 = evaluate_binormal(k, b, u0, t, false, &o)?;
+    let e1 = evaluate_binormal(k, b, u1, t, false, &o)?;
+    for ((e, other, u), offset) in [(&e0, &e1, u0), (&e1, &e0, u1)].into_iter().zip(offsets) {
+        let Some(face) = eu1::face(b, u)? else {
+            return Ok(false);
+        };
+        let Some(p) = crate::query::continuity::principal_curvatures(k, b, face, e.point)? else {
+            return Ok(false);
+        };
+        let toward = p.normal.dot(other.binormal).signum();
+        if [p.k1, p.k2]
+            .iter()
+            .any(|k| -k * toward * offset >= SHORT_OF_AXIS)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// How far each face of the knife edge with edge uses `u0`, `u1` bends towards the other in the
@@ -833,6 +881,10 @@ fn walls_meet_in_creases(
 /// A rim on one offset is noted where its setback falls under this part of the size asked.
 const NARROW_RIM: f64 = 0.9;
 
+/// An edge round a corner between curved walls keeps its neighbours' offsets where their setbacks
+/// on it are at least this part of the size asked.
+const TRUE_RIM: f64 = 0.99;
+
 /// How closely [`note_narrow_rim`] bounds a rim's least width, as a part of it.
 const NARROW_RIM_GAP: f64 = 1e-3;
 
@@ -899,7 +951,7 @@ fn note_narrow_rim(
 }
 
 /// Whether the offsets of a chain's edges between planes, which hold `size` at their wedge
-/// `anchor`, leave a setback less than [`NARROW_RIM`] of the one asked, or as much past it, on
+/// `anchor`, leave a setback less than `least` of the one asked, or as much past it, on
 /// the chain's edge `id`, which runs from one of those edges, `straight`, to another: a round run
 /// up a corner of leaning walls has its own wedge from its ends to its middle. Then every station
 /// of that edge holds the size with offsets of its own. Its sections at its two ends are its
@@ -918,7 +970,7 @@ fn one_offset_strays(
     straight: &[EdgeId],
     middle: Option<f64>,
     size: ChamferSize,
-    anchor: f64,
+    (anchor, least): (f64, f64),
 ) -> Result<bool> {
     let ChamferSize::Distances(asked) = size else {
         return Ok(false);
@@ -950,7 +1002,7 @@ fn one_offset_strays(
         strays |= left
             .into_iter()
             .zip(asked)
-            .any(|(d, a)| d < NARROW_RIM * a || a < NARROW_RIM * d);
+            .any(|(d, a)| d < least * a || a < least * d);
     }
     Ok(strays)
 }
@@ -2687,7 +2739,8 @@ impl FilletSession<'_> {
                     .copied()
                     .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
                 let own = wedges.get(index).copied();
-                if one_offset_strays(k, target, id, &straight, own, size, wedge)? {
+                let at = (wedge, NARROW_RIM);
+                if one_offset_strays(k, target, id, &straight, own, size, at)? {
                     super::note_open_chain_stationwise();
                     varying_chain = true;
                     wedge = own.ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
@@ -2982,6 +3035,7 @@ impl FilletSession<'_> {
             };
             let mut section_feet = None;
             let section_exact;
+            let mut feet_wedge = None;
             let mut asked_feet = None;
             let curved = {
                 let own = wedges.get(index).copied().unwrap_or(f64::NAN);
@@ -3020,6 +3074,12 @@ impl FilletSession<'_> {
                 } else {
                     None
                 };
+                if let (Some([x, y]), ChamferSize::Distances(d)) = (bends, size) {
+                    let [dx, dy] = if on_second { [d[1], d[0]] } else { d };
+                    feet_wedge = chamfer_section::arc_at(x, dx)
+                        .zip(chamfer_section::arc_at(y, dy))
+                        .map(|(a, b)| wedge - x * a - y * b);
+                }
                 match bends {
                     Some(bends) if bends.iter().any(|x| x.abs() > chamfer_section::STRAIGHT) => {
                         let bends = if on_second {
@@ -3120,6 +3180,7 @@ impl FilletSession<'_> {
                 },
                 exact: section_exact,
                 on_second,
+                feet_wedge,
             }));
             knife_sizes.push(None);
         }
@@ -3148,6 +3209,65 @@ impl FilletSession<'_> {
                 _ => ChainMember::Straight,
             }
         };
+        // Such an edge that runs round a corner from one neighbour to another holds its sizes at
+        // every station with offsets of its own, where its neighbours' would leave it narrower in
+        // its middle.
+        let mut round: Vec<Option<ChamferDefinition>> = vec![None; edges.len()];
+        for (index, &id) in edges.iter().enumerate() {
+            let (true, ChainMember::Varies, Some(own)) = (
+                own_sections::taken(),
+                member(index),
+                built.get(index).copied().flatten(),
+            ) else {
+                continue;
+            };
+            let beside: Vec<usize> = (0..edges.len())
+                .filter(|&i| chains.get(i) == chains.get(index))
+                .filter(|&i| matches!(member(i), ChainMember::Curved(_)))
+                .collect();
+            let next = beside.iter().find_map(|&i| {
+                let p = built.get(i).copied().flatten()?;
+                let (_, offsets) = p.curved?;
+                Some((value(OP_ALONG, &wedges, i).ok()?, p.feet_wedge?, offsets))
+            });
+            let Some((wedge, at_feet, offsets)) = next else {
+                continue;
+            };
+            let ends: Vec<EdgeId> = beside
+                .iter()
+                .filter_map(|&i| edges.get(i).copied())
+                .collect();
+            let size = value(OP_ALONG, sizes, index)?;
+            let middle = wedges.get(index).copied();
+            let target: &mut crate::Brep = &mut *self.objects.target;
+            let at = (wedge, TRUE_RIM);
+            if !one_offset_strays(k, target, id, &ends, middle, size, at)? {
+                continue;
+            }
+            // a station reads its offsets at its feet's normals: the setbacks on the straight
+            // section of the tangents there that give the neighbours' offsets
+            let [a, b] = offsets;
+            let r = if own.on_second { [b, a] } else { [a, b] };
+            let made = ChamferDefinition::of_offsets(r, at_feet)
+                .and_then(ChamferDefinition::at_every_station)
+                .ok();
+            let in_middle = made
+                .and_then(ChamferDefinition::station_size)
+                .zip(middle)
+                .and_then(|(size, w)| size.offsets(-det::cos(w - wedge + at_feet)).ok());
+            let Some((in_middle, _)) = in_middle else {
+                continue;
+            };
+            // (past the axis of a round up the corner its offset face folds: the neighbours'
+            // offsets are kept there)
+            if !offsets_clear_axes(k, target, id, in_middle)? {
+                continue;
+            }
+            if let (Some(slot), Some(made)) = (round.get_mut(index), made) {
+                own_sections::note_taken();
+                *slot = Some(made);
+            }
+        }
         let mut chamfers = Vec::new();
         let mut on_curves = Vec::new();
         let mut section_contacts = Vec::new();
@@ -3167,7 +3287,7 @@ impl FilletSession<'_> {
                 curved,
                 section_feet,
                 asked_feet,
-                held,
+                mut held,
                 on_second,
                 ..
             }) = entry
@@ -3232,6 +3352,9 @@ impl FilletSession<'_> {
                         .map_err(|_| size_invalid(id))?;
                     // where it fails on these, it is tried on the straight section's, as before
                     super::note_open_chain_stationwise();
+                    if let Some(every_station) = round.get(index).copied().flatten() {
+                        held = Some(every_station);
+                    }
                     (c, true)
                 }
                 _ => (straight, false),

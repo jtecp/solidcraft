@@ -346,6 +346,8 @@ fn issue_2486_chord_chamfers_of_a_cube_are_chords_by_their_definitions() {
 #[test]
 fn a_chamfer_beside_a_cylinder_along_the_edge_is_a_plane_by_its_definition() {
     use solidcore::boolean::api_brep::boolean_intersection;
+    use solidcore::curve::curve::Curve;
+    use solidcore::geom::extent1d::Extent1d;
     use solidcore::math::det::{acos, asin, cos, sin};
     use solidcore::primitive::api_primitives::create_cylinder;
     use solidcore::surface::surface::SurfaceKind;
@@ -438,7 +440,8 @@ fn a_chamfer_beside_a_cylinder_along_the_edge_is_a_plane_by_its_definition() {
 
 /// A corner between two cylinder walls under a flat, its wall edge rounded, chamfered round the
 /// flat's rim: beside the round the section varies along the rim, and the edges beside the
-/// cylinders still take the sizes asked, as they do with the wall edge left sharp.
+/// cylinders still take the sizes asked, as they do with the wall edge left sharp. So does the one
+/// round the corner, within 2% in its middle: the cylinders' offsets alone leave it 17% narrower.
 ///
 /// The body is `x^2 + z^2 <= 100`, `y^2 + z^2 <= 100`, `x, y >= 0`, `0 <= z <= 6`: its rim runs
 /// along `x = 8` and `y = 8`. A chamfer `d` along the flat and `dw` down the wall goes through
@@ -446,7 +449,9 @@ fn a_chamfer_beside_a_cylinder_along_the_edge_is_a_plane_by_its_definition() {
 #[test]
 fn a_chamfer_round_a_rounded_corner_keeps_its_sizes_beside_the_cylinders() {
     use solidcore::boolean::api_brep::boolean_intersection;
+    use solidcore::curve::curve::Curve;
     use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::extent1d::Extent1d;
     use solidcore::math::det::{asin, atan2, cos, sin};
     use solidcore::primitive::api_primitives::create_cylinder_on;
     use solidcore::surface::surface::SurfaceKind;
@@ -505,6 +510,13 @@ fn a_chamfer_round_a_rounded_corner_keeps_its_sizes_beside_the_cylinders() {
                     matches!(s.kind(), SurfaceKind::Plane(_))
                 })
                 .unwrap();
+            let was: Vec<_> = rim
+                .iter()
+                .map(|&e| {
+                    let c = edge::evaluation_curve(&b, e).unwrap().unwrap().clone();
+                    (c, b.edge(e).unwrap().interval)
+                })
+                .collect();
             {
                 let mut s = FilletSession::new(&mut k, &mut b).unwrap();
                 let sizes = vec![ChamferSize::Distances([d, dw]); rim.len()];
@@ -536,6 +548,53 @@ fn a_chamfer_round_a_rounded_corner_keeps_its_sizes_beside_the_cylinders() {
                 beside[usize::from(worst[1] < worst[0])] += 1;
             }
             assert_eq!(beside, [1, 1], "{case}: one plane beside each wall");
+            // At 2 the offsets reach the axis of the round of 3: it keeps its neighbours'.
+            if !rounded || d > 1.5 {
+                continue;
+            }
+            // Round the corner too: a point as far from the rim as asked, in the plane square to
+            // it, is that far from the rim's nearest point. The chamfers beside it end where the
+            // wall's boundary leans over the round, so its ends are theirs, a little narrower.
+            let from_rim = |q: Point3| {
+                let near = |(c, t): &(Curve, Extent1d)| {
+                    let far = |s: f64| c.evaluate_point(&k, t.evaluate(s)).unwrap().distance(q);
+                    let (mut at, mut step) = (0.5_f64, 0.25);
+                    while step > 1e-9 {
+                        at = [at - step, at, at + step]
+                            .map(|s| s.clamp(0.0, 1.0))
+                            .into_iter()
+                            .min_by(|x, y| far(*x).total_cmp(&far(*y)))
+                            .unwrap();
+                        step *= 0.6;
+                    }
+                    far(at)
+                };
+                was.iter().map(near).fold(f64::INFINITY, f64::min)
+            };
+            let mut rails = [0, 0];
+            for e in find(&b, &k, &|q| q.z > 4.0) {
+                let c = edge::evaluation_curve(&b, e).unwrap().unwrap();
+                let t = b.edge(e).unwrap().interval;
+                let at = |s: f64| c.evaluate_point(&k, t.evaluate(s)).unwrap();
+                let side = |s: f64| at(s).x - at(s).y;
+                if side(0.0) * side(1.0) > -1e-3 {
+                    continue;
+                }
+                let on_wall = at(0.5).z < 6.0 - 1e-6;
+                let want = if on_wall { dw } else { d };
+                for i in 0..=20 {
+                    let part = f64::from(i) / 20.0;
+                    let off = (from_rim(at(part)) - want).abs() / want;
+                    let most = if i == 10 { 0.02 } else { 0.1 };
+                    assert!(off < most, "{case}: {off} off at {part}, wall {on_wall}");
+                }
+                rails[usize::from(on_wall)] += 1;
+            }
+            assert_eq!(
+                rails,
+                [1, 1],
+                "{case}: the chamfer's ends on the round and the flat"
+            );
         }
     }
 }
